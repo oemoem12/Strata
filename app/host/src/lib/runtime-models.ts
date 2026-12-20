@@ -3,24 +3,41 @@ import { gpuId } from './monitor-hardware';
 /** An external engine's chat stream does not hand the host its token usage, so the host's serving
  *  rows only carry timing and live state. The engine's own /metrics rows do carry the full
  *  statistics. Merge by completion time: keep the serving row (state, cancel, instance), and fill
- *  the statistics the engine measured. A row that already has stats is left alone. */
+ *  the statistics the engine measured. A row that already has stats is left alone. Requests sent
+ *  straight to the engine's API (LAN clients, curl) never open a host row: keep those engine rows
+ *  too, so the Monitor's speed and recent requests include them. */
 function mergeRealRequests(reported:ServeRequest[]|undefined,log:ServeRequest[]):ServeRequest[]{
   if(!reported?.length)return log;
-  return log.map(r=>{
-    if(r.tokensIn!=null||r.tokensOut!=null||r.tps!=null)return r;
+  const claimed=new Set<number>();
+  const merged=log.map(r=>{
     const at=Date.parse(r.at??'');
-    if(!Number.isFinite(at))return r;
-    // The host row's at is the start time; the engine row's at is when it finished.
-    const done=at+(r.durationMs??0);
-    const match=reported.find(e=>{
-      const when=Date.parse(e.at??'');
-      return Number.isFinite(when)&&(Math.abs(when-done)<3000||Math.abs(when-at)<3000);
-    });
-    if(!match)return r;
-    return {...r,tokensIn:match.tokensIn,tokensOut:match.tokensOut,cachedTokens:match.cachedTokens,
-      tps:match.tps,promptTps:match.promptTps,hitRate:match.hitRate,pcieShare:match.pcieShare,
-      finishReason:match.finishReason,usageSource:match.usageSource,durationMs:r.durationMs||match.durationMs};
+    let match=-1,best=Infinity;
+    if(Number.isFinite(at)){
+      // The host row's at is the start time; the engine row's at is when it finished.
+      const done=at+(r.durationMs??0);
+      reported.forEach((e,index)=>{
+        if(claimed.has(index))return;
+        const when=Date.parse(e.at??'');
+        if(!Number.isFinite(when))return;
+        const gap=Math.min(Math.abs(when-done),Math.abs(when-at));
+        if(gap<3000&&gap<best){best=gap;match=index;}
+      });
+    }
+    if(match<0)return r;
+    claimed.add(match);
+    if(r.tokensIn!=null||r.tokensOut!=null||r.tps!=null)return r;
+    const e=reported[match];
+    return {...r,tokensIn:e.tokensIn,tokensOut:e.tokensOut,cachedTokens:e.cachedTokens,
+      tps:e.tps,promptTps:e.promptTps,hitRate:e.hitRate,pcieShare:e.pcieShare,
+      finishReason:e.finishReason,usageSource:e.usageSource,durationMs:r.durationMs||e.durationMs};
   });
+  reported.forEach((e,index)=>{
+    if(claimed.has(index))return;
+    const when=Date.parse(e.at??'');
+    const start=Number.isFinite(when)?new Date(when-(e.durationMs??0)).toISOString():e.at;
+    merged.push({...e,at:start,id:e.id??`engine-${index}`,client:e.client??'External API',endpoint:e.endpoint??'/chat/completions'});
+  });
+  return merged.sort((a,b)=>(Date.parse(b.at)||0)-(Date.parse(a.at)||0));
 }
 export function deviceLabel(ids:string[],hardware:Hardware|null){
   if(!ids.length)return 'CPU only';

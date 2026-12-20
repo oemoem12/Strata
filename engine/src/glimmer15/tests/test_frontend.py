@@ -144,6 +144,17 @@ class FormatTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.fmt.encode(bad, "low")
 
+    def test_content_parts(self):
+        parts = [{"role": "user", "content": [{"type": "text", "text": "hi "},
+                                              {"type": "input_text", "text": "there"}]}]
+        rendered = self.fmt.tok.decode(self.fmt.encode(parts, "low"), skip_special_tokens=False)
+        self.assertIn("hi there", rendered)
+        for bad in ([{"role": "user", "content": [{"type": "image_url",
+                                                   "image_url": {"url": "https://x"}}]}],
+                    [{"role": "user", "content": [{"type": "text"}]}]):
+            with self.assertRaises(ValueError):
+                self.fmt.encode(bad, "low")
+
 
 if __name__ == "__main__":
     root = Path(sys.argv.pop(1))

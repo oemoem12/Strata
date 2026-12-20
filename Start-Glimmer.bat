@@ -31,6 +31,17 @@ rem ---------------- Network ----------------
 rem Engine API port (OpenAI-compatible). The web UI host port.
 set "ENGINE_PORT=18000"
 set "APP_PORT=8791"
+rem Engine bind address. 0.0.0.0 exposes the OpenAI-compatible API to the
+rem local network (http://<this-PC's-LAN-IP>:%ENGINE_PORT%/v1); use 127.0.0.1
+rem to keep it local-only. Allow TCP %ENGINE_PORT% in Windows Firewall for the
+rem Private profile. The web UI host still talks to it over 127.0.0.1.
+set "ENGINE_HOST=0.0.0.0"
+rem API key required for engine endpoints (clients send "Authorization: Bearer
+rem <key>"; x-api-key is also accepted). Empty = no auth: the LAN API is open
+rem to anyone on the local network. The web UI host uses the same value as
+rem STRATA_SERVER_KEY for its internal probes; when a key is set, the saved
+rem model connection in Strata must carry this key too.
+set "API_KEY="
 
 rem ---------------- Inference parameters ----------------
 rem GPUs: 1 | 2 | 4 (this machine: 1x RTX 3080 20GB -> keep 1).
@@ -47,19 +58,25 @@ set "KV_BITS=4"
 rem Streaming context is built in: finished prompt windows spill to host RAM
 rem in 2048-token pages, and each turn restores the longest common token
 rem prefix. No flag is needed -- raising CAPACITY is what lengthens the window.
-rem 65536 is the engine's HARD cap (runner checks 32-65536); it is the longest
-rem context possible without recompiling the CUDA engine. Above 32768 the
-rem runner uses tiled attention: at 65536 its workspace needs ~2.28 GB free
-rem VRAM and streaming uses ~3.8 GB host RAM. This PC had ~2.6 GB VRAM and
-rem ~4.2 GB RAM free at setup time, so 65536 is tight. If the engine reports
-rem "insufficient free VRAM", step down to 49152 (workspace ~1.77 GB) or
-rem 32768 (~1.27 GB). A request needs input + MAX_TOKENS + 16 draft slots
-rem inside CAPACITY.
-set "CAPACITY=65536"
-rem Default max tokens per response.
-set "MAX_TOKENS=2048"
-rem Default reasoning effort: low | medium | high | xhigh
-set "REASONING_EFFORT=low"
+rem The runner allows 32-131072. Above 32768 it uses tiled attention and
+rem keeps only the newest 4 host pages (8192 tokens, ~0.5 GB RAM) so a long
+rem prompt no longer pins 59 KiB per token in RAM. At 131072 the CUDA split
+rem workspace needs ~1.5 GB free VRAM; a request needs input + MAX_TOKENS +
+rem 16 draft slots inside CAPACITY (about 122K prompt with MAX_TOKENS=8192).
+rem If the engine reports "insufficient free VRAM", step down to 114688,
+rem 98304 or 65536. Above 131072 needs another code rebuild or smaller
+rem prefill chunks.
+set "CAPACITY=131072"
+rem Output budget for one reply, INCLUDING hidden thinking. The engine stops
+rem at this token count even if the model is still thinking, which leaves no
+rem visible answer. 8192 leaves room for medium thinking plus the answer.
+rem For xhigh thinking use 16384 (the runner's per-request ceiling).
+set "MAX_TOKENS=8192"
+rem Default reasoning effort: low | medium | high | xhigh.
+rem This model's template maps low=8, medium=32, high=256, xhigh=512 thinking
+rem strength. xhigh with the old 2048 budget spent every token on thought and
+rem returned "finish=length" with no body. medium is the balanced default.
+set "REASONING_EFFORT=medium"
 
 rem ---------------- Optional control vector ----------------
 rem Refusal-direction vector (.gguf): empty = skip, or full path.
@@ -101,12 +118,13 @@ if defined CVEC (
         set "ENGINE_ARGS=!ENGINE_ARGS! --cvec !CVEC!"
     )
 )
+if defined API_KEY set "ENGINE_ARGS=!ENGINE_ARGS! --api-key %API_KEY%"
 
 rem ---------------- serve / chat modes ----------------
 if /i "%MODE%"=="serve" (
     cd /d "D:\Strata-glimmer\engine\src\glimmer15"
-    echo Serving OpenAI-compatible API on http://127.0.0.1:%ENGINE_PORT%/v1 ...
-    %PYTHON% glimmer_serve.py serve !ENGINE_ARGS! --host 127.0.0.1 --port %ENGINE_PORT%
+    echo Serving OpenAI-compatible API on http://%ENGINE_HOST%:%ENGINE_PORT%/v1 ...
+    %PYTHON% glimmer_serve.py serve !ENGINE_ARGS! --host %ENGINE_HOST% --port %ENGINE_PORT%
     goto :end
 )
 if /i "%MODE%"=="chat" (
@@ -123,8 +141,17 @@ if "!ENGINE_CODE!"=="200" (
     echo Engine already running on port %ENGINE_PORT%.
     goto :host
 )
+rem The health port opens only after ~17 GB of weights finish verifying. Do
+rem not start a second engine while the first is still loading: two runners
+rem would compete for the 20 GB card and can make startup look hung.
+tasklist /FI "IMAGENAME eq glimmer_runner.exe" 2>nul | find /I "glimmer_runner.exe" >nul
+if not errorlevel 1 goto :engine_loading
 echo Starting glimmer engine on port %ENGINE_PORT% (first load verifies ~17 GB of weights, about a minute) ...
-start "Strata Glimmer Engine" cmd /k "cd /d D:\Strata-glimmer\engine\src\glimmer15 && %PYTHON% glimmer_serve.py serve !ENGINE_ARGS! --host 127.0.0.1 --port %ENGINE_PORT%"
+start "Strata Glimmer Engine" cmd /k "cd /d D:\Strata-glimmer\engine\src\glimmer15 && %PYTHON% glimmer_serve.py serve !ENGINE_ARGS! --host %ENGINE_HOST% --port %ENGINE_PORT%"
+goto :wait_init
+:engine_loading
+echo A glimmer_runner.exe is already starting or serving; waiting for port %ENGINE_PORT% instead of starting another model ...
+:wait_init
 
 rem 2) Wait until the engine answers (up to ~5 minutes).
 set /a WAIT_TRIES=0
@@ -141,8 +168,14 @@ goto :end
 
 rem 3) Web UI host: adopts the engine via STRATA_SERVER_URL.
 :host
+curl.exe -s -o nul -w "%%{http_code}" --max-time 3 http://127.0.0.1:%APP_PORT%/api/health > "%TEMP%\strata-host-health.txt" 2>nul
+set /p HOST_CODE=<"%TEMP%\strata-host-health.txt"
+if "!HOST_CODE!"=="200" (
+    echo Strata web UI already running on port %APP_PORT%.
+    goto :open
+)
 echo Starting Strata web UI on http://127.0.0.1:%APP_PORT%/ ...
-start "Strata Console" cmd /k "cd /d D:\Strata-glimmer\app\host && set STRATA_SERVER_URL=http://127.0.0.1:%ENGINE_PORT%&& set STRATA_REAL_ENGINE=1&& set STRATA_PORT=%APP_PORT%&& node server\index.mjs --dist dist"
+start "Strata Console" cmd /k "cd /d D:\Strata-glimmer\app\host && set STRATA_SERVER_URL=http://127.0.0.1:%ENGINE_PORT%&& set STRATA_REAL_ENGINE=1&& set STRATA_SERVER_KEY=%API_KEY%&& set STRATA_PORT=%APP_PORT%&& node server\index.mjs --dist dist"
 
 rem 4) Wait until the host listens, then open the browser.
 set /a WAIT_TRIES=0
@@ -159,6 +192,7 @@ start "" http://127.0.0.1:%APP_PORT%/
 echo.
 echo Strata console:  http://127.0.0.1:%APP_PORT%/
 echo Engine API:      http://127.0.0.1:%ENGINE_PORT%/v1/chat/completions
+echo LAN API:         http://[this-PC-LAN-IP]:%ENGINE_PORT%/v1/chat/completions  (ENGINE_HOST=%ENGINE_HOST%)
 echo Keep both windows open; closing the engine window stops inference.
 
 :end

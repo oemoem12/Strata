@@ -45,9 +45,9 @@ first token. Statistics exclude the initial weight load. Invalid input
 returns an error object. An inference failure exits the process. Diagnostics
 go to stderr. Close stdin to release all ranks.
 
-Use 1 to 16384 output tokens. Input length plus the output budget plus
+Use 1 up to the remaining context as output tokens. Input length plus the output budget plus
 16 speculative slots must fit the configured capacity. Use `--capacity`
-or `--max-context` (32 to 65536, default 12288). Above 32768 the runner uses
+or `--max-context` (32 to 131072, default 12288). Above 32768 the runner uses
 the tiled global attention fallback and checks free VRAM on each device
 before allocating the split workspace. If startup fails, choose a smaller
 capacity. A single RTX 3090 ran a 36864-token input at capacity 65536.
@@ -59,9 +59,11 @@ one input token always runs to recover next-token logits. Global target KV
 stays in device memory. Local target and draft KV use different rings.
 The runner copies completed prompt windows to host RAM before they wrap,
 then restores the last 2048 rows ending at the match. It excludes speculative
-and generated rows. Host storage grows in 2048-token pages up to the largest
-prompt seen (about 59 KiB per token on one rank, 39.5 KiB per token per rank
-with split attention). Use `"reuse":false` for a cold pass. The resulting
+and generated rows. Host storage uses 2048-token pages (about 59 KiB per
+token on one rank, 39.5 KiB per token per rank with split attention) and keeps
+the newest four pages (8192 tokens). A matched prefix whose restore window is
+older than those pages falls back to a cold prefill. Use `"reuse":false` for a
+cold pass. The resulting
 prompt still becomes the next cache entry. `cached_tokens` reports the actual
 match used. `setup_s` includes restoration, `pp_s` includes new snapshots.
 

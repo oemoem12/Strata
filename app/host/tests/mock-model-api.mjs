@@ -18,6 +18,7 @@ export async function createMockModelApi(port = 0) {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const send = value => res.write(`data: ${JSON.stringify(value)}\r\n\r\n`);
     if (body.model === 'truncated') { send({ choices: [{ index: 0, delta: { content: 'Partial' } }] }); res.end(); return; }
+    if (body.model === 'thought-only') { send({ choices: [{ index: 0, delta: { reasoning_content: 'Thinking hard.' } }] }); send({ choices: [{ index: 0, delta: {}, finish_reason: 'length' }], usage: { prompt_tokens: 10, completion_tokens: 12 } }); res.write('data: [DONE]\r\n\r\n'); res.end(); return; }
     if (body.model === 'stream-error') { send({ error: { message: 'secret test-key' } }); res.end(); return; }
     if (body.model === 'slow') { send({ choices: [{ index: 0, delta: { content: 'Partial' } }] }); const timer = setInterval(() => res.write(': ping\n\n'), 500); res.on('close', () => clearInterval(timer)); return; }
     if (req.url.endsWith('/messages')) {

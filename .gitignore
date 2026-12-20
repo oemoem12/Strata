@@ -129,6 +129,7 @@ node_modules/
 _tmp_audit/
 
 # local Windows port probes and agent session memory (never committed)
+/unsloth_compiled_cache/
 /probe*.cpp
 /probe*.exe
 /probe*.obj

@@ -228,11 +228,12 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     const res = await request(connection, protocol === 'anthropic' ? 'messages' : protocol === 'openai-responses' ? 'responses' : 'chat/completions', { method: 'POST', body: JSON.stringify(payload), signal: requestSignal });
     if (!res.body) fail('The model API returned an empty response.');
     onFrame({ type: 'start', model: model.name, contextMax: model.contextMax, demo: false });
-    let tokensIn = null, tokensOut = null, textLength = 0, firstToken = null, finished = false;
+    let tokensIn = null, tokensOut = null, textLength = 0, thoughtLength = 0, firstToken = null, finished = false;
     function emit(type, value) {
       if (typeof value !== 'string' || !value) return;
       if (firstToken === null) firstToken = Date.now() - started;
       if (type === 'delta') textLength += value.length;
+      else if (type === 'reasoning') thoughtLength += value.length;
       onFrame({ type, text: value });
     }
     function usage(value) {
@@ -284,7 +285,9 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       if (buffer) line(buffer.replace(/\r$/, '')); line('');
       requestSignal.throwIfAborted();
       if (!finished) fail('The API connection ended early. Partial output is preserved; try again.');
-      if (!textLength) fail('The model returned no text. Choose a model that supports text chat.');
+      if (!textLength) fail(thoughtLength
+        ? 'The model only produced thinking and ran out of output before answering. Lower the reasoning effort or raise the output limit.'
+        : 'The model returned no text. Choose a model that supports text chat.');
     } finally { stopListening(); await reader.cancel().catch(() => {}); reader.releaseLock(); }
     const durationMs = Date.now() - started;
     const result = { tokensIn, tokensOut, usageSource: tokensIn !== null && tokensOut !== null ? 'reported' : 'unavailable', durationMs, ttftMs: firstToken, tps: answerSpeed(tokensOut, durationMs, firstToken) };

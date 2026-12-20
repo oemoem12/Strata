@@ -63,7 +63,7 @@ test('truncated streams, provider stream errors, and cancellation preserve outpu
   const mock = await createMockModelApi(), directory = mkdtempSync(join(tmpdir(), 'strata-providers-'));
   t.after(async () => { await mock.close(); rmSync(directory, { recursive: true, force: true }); });
   const service = createModelProviders({ directory });
-  const connection = service.save({ kind: 'custom', name: 'Mock', baseUrl: mock.baseUrl, protocol: 'openai-chat', apiKey: 'test-key', models: ['truncated', 'stream-error', 'slow'].map(id => ({ id })) }).connections[0];
+  const connection = service.save({ kind: 'custom', name: 'Mock', baseUrl: mock.baseUrl, protocol: 'openai-chat', apiKey: 'test-key', models: ['truncated', 'stream-error', 'slow', 'thought-only'].map(id => ({ id })) }).connections[0];
   for (const modelId of ['truncated', 'stream-error']) {
     const frames = [];
     await assert.rejects(service.stream({ selection: { connectionId: connection.id, modelId }, message: 'Test', onFrame: frame => frames.push(frame) }), err => !err.message.includes('test-key'));
@@ -72,6 +72,10 @@ test('truncated streams, provider stream errors, and cancellation preserve outpu
   const controller = new AbortController(), frames = [];
   await assert.rejects(service.stream({ selection: { connectionId: connection.id, modelId: 'slow' }, message: 'Test', signal: controller.signal, onFrame: frame => { frames.push(frame); if (frame.type === 'delta') controller.abort(); } }), { name: 'AbortError' });
   assert.equal(frames.find(f => f.type === 'delta').text, 'Partial'); assert.equal(frames.some(f => f.type === 'done'), false);
+  const thoughts = [];
+  await assert.rejects(service.stream({ selection: { connectionId: connection.id, modelId: 'thought-only' }, message: 'Test', onFrame: frame => thoughts.push(frame) }), /only produced thinking and ran out of output/);
+  assert.equal(thoughts.some(f => f.type === 'reasoning'), true);
+  assert.equal(thoughts.some(f => f.type === 'done'), false);
 });
 
 

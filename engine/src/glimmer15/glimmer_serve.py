@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Text chat for the packed INT4 target and DFlash-2 assistant."""
 import argparse
+import hmac
 import json
+import os
 import re
 import subprocess
 import sys
@@ -54,14 +56,37 @@ class Telemetry:
 
     def begin(self, prompt_tokens, max_tokens):
         with self.lock:
-            self.state = "generating"
-            self.prompt_read = prompt_tokens
+            # The runner spends its first phase reading the prompt before it
+            # emits any token. Call that reading, so the Monitor does not
+            # show a generating request with no speed while prefill runs.
+            self.state = "reading"
+            self.prompt_read = 0
             self.prompt_total = prompt_tokens
             self.generated = 0
             self.max_tokens = max_tokens
             self.tok_s = 0.0
             self.prefill_tok_s_mean = 0.0
             self.running = 1
+            self._decode_start = 0.0
+
+    def prefill(self, done, total, elapsed):
+        """Live prompt-reading progress from the runner's prefill chunks."""
+        with self.lock:
+            self.state = "reading"
+            self.prompt_read = max(0, min(int(done), int(total)))
+            self.prompt_total = max(0, int(total))
+            if self.prompt_read and elapsed and elapsed > 0.05:
+                self.prefill_tok_s_mean = self.prompt_read / elapsed
+
+    def abort(self):
+        """A failed request leaves the live state idle without erasing the last speeds."""
+        with self.lock:
+            self.state = "idle"
+            self.prompt_read = 0
+            self.prompt_total = 0
+            self.generated = 0
+            self.max_tokens = 0
+            self.running = 0
             self._decode_start = 0.0
 
     def progress(self, generated):
@@ -73,6 +98,7 @@ class Telemetry:
             if not self._decode_start:
                 self._decode_start = now
             self.generated = generated
+            self.prompt_read = self.prompt_total
             elapsed = now - self._decode_start
             if elapsed > 0.05:
                 self.tok_s = generated / elapsed
@@ -115,9 +141,11 @@ class Telemetry:
             self.generated = 0
             self.max_tokens = 0
             self.running = 0
-            self.tok_s = 0.0
-            self.prefill_tok_s_mean = 0.0
             self._decode_start = 0.0
+            # Keep the last measured speeds while idle: the Monitor reads the
+            # last request's decode and prefill rates from here after a burst.
+            self.tok_s = tok_s
+            self.prefill_tok_s_mean = prefill_tps
 
     def snapshot(self, requests=False):
         """Return the dashboard JSON the host's parseEngineMetrics recognises."""
@@ -226,13 +254,19 @@ class Runner:
         if stream and send is None:
             fail("stream requires an event sink")
         limit = request.get("max_completion_tokens", request.get("max_tokens", self.args.max_tokens))
-        if type(limit) is not int or not 1 <= limit <= 16384:
-            fail("max_tokens must be an integer in [1,16384]")
+        if type(limit) is not int or limit < 1:
+            fail("max_tokens must be a positive integer")
         policy = Policy(request)
         effort = request.get("reasoning_effort", self.args.reasoning_effort)
         ids = self.format.encode(request.get("messages"), effort, policy=policy)
-        if len(ids) + limit + 16 > self.args.capacity:
-            fail("prompt and output exceed capacity minus 16 reserved tokens")
+        room = self.args.capacity - 16 - len(ids)
+        if room < 1:
+            fail("prompt exceeds capacity minus 16 reserved tokens")
+        # Agents often ask for 32K-128K output regardless of prompt size.
+        # Fit the requested budget to the remaining window (like the desktop
+        # host's fit_max_tokens) instead of rejecting the whole request.
+        if limit > room:
+            limit = room
         params = {k: request[k] for k in ("temperature", "top_k", "top_p", "min_p", "seed")
                   if request.get(k) is not None}
         if "seed" in params and (type(params["seed"]) is not int or
@@ -254,49 +288,66 @@ class Runner:
         if telemetry:
             telemetry.begin(len(ids), limit)
         emitted = 0
-        self.proc.stdin.write(json.dumps(params, allow_nan=False) + "\n")
-        row = self.read()
-        if "error" in row:
-            fail(row["error"])
-        # Always drain the current response on disconnect or malformed output.
-        # A subsequent client must never consume the previous turn's IDs.
+
+        def read_row():
+            # The runner reports finished prefill chunks before it emits any
+            # token. Consume those lines for the live Monitor reading.
+            while True:
+                row = self.read()
+                if "prefill" in row and isinstance(row["prefill"], list):
+                    if telemetry:
+                        telemetry.prefill(row["prefill"][0], row["prefill"][1], row.get("elapsed_s"))
+                    continue
+                return row
+
         try:
-            chunk({"role": "assistant"})
-            while "delta" in row:
-                text = "".join(decoder.step(self.format.tok, i) or "" for i in row["delta"])
-                channels.feed(text)
-                emitted += len(row["delta"])
-                if telemetry:
-                    telemetry.progress(emitted)
-                if feedback:
-                    self.proc.stdin.write("stop\n" if channels.stopped else "next\n")
-                row = self.read()
-        finally:
-            while "delta" in row and self.proc.poll() is None:
-                emitted += len(row["delta"])
-                if telemetry:
-                    telemetry.progress(emitted)
-                if feedback:
-                    self.proc.stdin.write("stop\n")
-                row = self.read()
-        output = row.pop("ids")
-        if not params["stream"]:
-            channels.feed(self.format.tok.decode(output, skip_special_tokens=False))
-        message, finish = channels.finish()
-        usage = dict(prompt_tokens=len(ids), completion_tokens=len(output),
-                     total_tokens=len(ids) + len(output),
-                     prompt_tokens_details=dict(cached_tokens=row["cached_tokens"]))
-        row["prefill_ms"] = row["pp_s"] * 1000
-        if telemetry:
-            telemetry.finish(row, usage, finish)
-        if stream:
-            chunk({}, finish)
-            if opts.get("include_usage"):
-                send(dict(**meta, object="chat.completion.chunk", choices=[], usage=usage, timings=row))
-            return
-        return dict(**meta, object="chat.completion",
-                    choices=[dict(index=0, message=message, finish_reason=finish)],
-                    usage=usage, timings=row)
+            self.proc.stdin.write(json.dumps(params, allow_nan=False) + "\n")
+            row = read_row()
+            if "error" in row:
+                fail(row["error"])
+            # Always drain the current response on disconnect or malformed output.
+            # A subsequent client must never consume the previous turn's IDs.
+            try:
+                chunk({"role": "assistant"})
+                while "delta" in row:
+                    text = "".join(decoder.step(self.format.tok, i) or "" for i in row["delta"])
+                    channels.feed(text)
+                    emitted += len(row["delta"])
+                    if telemetry:
+                        telemetry.progress(emitted)
+                    if feedback:
+                        self.proc.stdin.write("stop\n" if channels.stopped else "next\n")
+                    row = read_row()
+            finally:
+                while "delta" in row and self.proc.poll() is None:
+                    emitted += len(row["delta"])
+                    if telemetry:
+                        telemetry.progress(emitted)
+                    if feedback:
+                        self.proc.stdin.write("stop\n")
+                    row = read_row()
+            output = row.pop("ids")
+            if not params["stream"]:
+                channels.feed(self.format.tok.decode(output, skip_special_tokens=False))
+            message, finish = channels.finish()
+            usage = dict(prompt_tokens=len(ids), completion_tokens=len(output),
+                         total_tokens=len(ids) + len(output),
+                         prompt_tokens_details=dict(cached_tokens=row["cached_tokens"]))
+            row["prefill_ms"] = row["pp_s"] * 1000
+            if telemetry:
+                telemetry.finish(row, usage, finish)
+            if stream:
+                chunk({}, finish)
+                if opts.get("include_usage"):
+                    send(dict(**meta, object="chat.completion.chunk", choices=[], usage=usage, timings=row))
+                return
+            return dict(**meta, object="chat.completion",
+                        choices=[dict(index=0, message=message, finish_reason=finish)],
+                        usage=usage, timings=row)
+        except BaseException:
+            if telemetry:
+                telemetry.abort()
+            raise
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -320,13 +371,33 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def error(self, status, message):
-        self.reply(status, {"error": {"message": message, "code": status}})
+        data = json.dumps({"error": {"message": message, "code": status}}, ensure_ascii=False).encode()
+        self.send_response(status)
+        if status == 401:
+            self.send_header("WWW-Authenticate", 'Bearer realm="glimmer"')
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def authorized(self):
+        expected = getattr(self.server, "api_key", None)
+        if not expected:
+            return True
+        header = self.headers.get("Authorization", "")
+        supplied = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        if not supplied:
+            supplied = self.headers.get("x-api-key", "").strip()
+        return bool(supplied) and hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
 
     def do_GET(self):
         if self.path == "/health":
             ok = self.server.runner.proc.poll() is None
             self.reply(200 if ok else 503, {"status": "ok" if ok else "offline"})
-        elif self.path == "/v1/status":
+            return
+        if not self.authorized():
+            return self.error(401, "invalid or missing API key")
+        if self.path == "/v1/status":
             # The app host adopts this worker when /v1/status answers with
             # service "strata" (see app/host/server/inference.mjs).
             runner = self.server.runner
@@ -351,6 +422,8 @@ class Handler(BaseHTTPRequestHandler):
             self.error(404, "unknown endpoint")
 
     def do_POST(self):
+        if not self.authorized():
+            return self.error(401, "invalid or missing API key")
         if self.path != "/v1/chat/completions":
             return self.error(404, "unknown endpoint")
         started = False
@@ -430,6 +503,7 @@ def main():
     parser.add_argument("--prompt")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18000)
+    parser.add_argument("--api-key", default=os.environ.get("GLIMMER_API_KEY") or None)
     args = parser.parse_args()
     telemetry = Telemetry(args.capacity)
     runner = Runner(args, telemetry)
@@ -443,6 +517,7 @@ def main():
                 server.run_lock = threading.Lock()
                 server.runner = runner
                 server.telemetry = telemetry
+                server.api_key = args.api_key
                 print(f"Serving on {server.server_address}", file=sys.stderr, flush=True)
                 server.serve_forever()
     finally:

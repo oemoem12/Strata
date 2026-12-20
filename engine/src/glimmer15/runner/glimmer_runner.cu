@@ -197,18 +197,33 @@ struct Rank: t::Linear {
     // Absolute prompt rows, layer-major inside each host page. Global
     // attention already has linear storage on the device. The two local
     // rings wrap independently and decode can overwrite both completely.
-    vector<std::unique_ptr<char[]>> history;
+    // Retain only the newest pages: a restore reads at most the 2048 rows
+    // before the matched prefix, and keeping every page would pin tens of
+    // GiB of host RAM for a long prompt. Older matches fall back to cold.
+    static constexpr int history_pages=4;
+    std::map<int,std::unique_ptr<char[]>> history;
+    bool can_restore(int from,int to) const{
+        while(from<to){
+            int page=from/d::W;
+            if(!history.count(page))return false;
+            from=std::min(to,(page+1)*d::W);
+        }
+        return true;
+    }
     void transfer(int from,int to,bool restore){
         int row_bytes=cfg.heads==32?512:256;
         constexpr int draft_bytes=d::K*sizeof(B);
         while(from<to){
             int page=from/d::W,off=from%d::W;
             int count=std::min({to-from,d::W-off,t::ring-from%t::ring});
-            if(int(history.size())<=page){
-                require(!restore&&page==int(history.size()),"missing prompt page");
-                history.emplace_back(new char[d::W*(78*row_bytes+10*draft_bytes)]);
+            auto it=history.find(page);
+            if(it==history.end()){
+                require(!restore&&(history.empty()||page>history.rbegin()->first),"missing prompt page");
+                while(int(history.size())>=history_pages)history.erase(history.begin());
+                it=history.emplace(page,std::unique_ptr<char[]>(
+                    new char[d::W*(78*row_bytes+10*draft_bytes)])).first;
             }
-            char* base=history[page].get();
+            char* base=it->second.get();
             auto copy=[&](void* device,int ring,int bytes){
                 auto gpu=static_cast<char*>(device)+(from%ring)*bytes;
                 auto cpu=base+off*bytes;
@@ -381,7 +396,12 @@ struct Rank: t::Linear {
         init_draft(dr);
         require(cfg.chunk==128||cfg.chunk==256||cfg.chunk==512||cfg.chunk==1024,"attention chunk");
         int splits=(std::max(capacity,t::ring+cfg.chunk)+cfg.chunk-1)/cfg.chunk;
-        size_t partials=size_t(batch)*cfg.heads*splits;
+        // Above 32768 the wide prefill path runs in 128-row attention
+        // blocks (decoded_k is not allocated), so the split workspace only
+        // needs 128 rows there. Keeping batch rows would double VRAM use
+        // for no benefit and block capacities over 65536.
+        int partial_batch=capacity>32768?std::min(batch,128):batch;
+        size_t partials=size_t(partial_batch)*cfg.heads*splits;
         if(capacity>32768){
             // Check each rank after packing, before allocating the large
             // split workspace. Leave room for graph instantiation.
@@ -679,6 +699,7 @@ struct Rank: t::Linear {
         t::State target{cached,0,0,0};
         CU(cudaMemcpy(w.state,&target,sizeof(target),cudaMemcpyHostToDevice));
         if(cached)transfer(std::max(0,cached-d::W),cached,true);
+        else history.clear();
         if(save)CU(cudaMemset(cache,0,5*sizeof(d::Cache)));
         CU(cudaMemcpy(prompt+cached,ids.data()+cached,(ids.size()-cached)*4,cudaMemcpyHostToDevice));
         CU(cudaDeviceSynchronize());
@@ -708,7 +729,7 @@ struct Case {
     int width=0,pp_tile=0;
     string pp_method;
     void load(){
-        require(tokens>=2&&tokens<=16384,"invalid output limit");
+        require(tokens>=2&&tokens<=131072,"invalid output limit");
         require(topology=="1"||topology=="2"||topology=="4"||topology=="hybrid","invalid topology");
         require(mode=="serial"||mode=="graph"||(mode=="eager"&&topology=="1"),"invalid mode");
         std::ifstream f(path);require(bool(f),"missing prompt "+path);
@@ -811,6 +832,10 @@ struct Session {
         if(resident&&options->reuse){
             int limit=std::min(previous.size(),test.ids.size()-1);
             while(cached<limit&&previous[cached]==test.ids[cached])++cached;
+            // Retained host pages only cover recent positions. A longer
+            // common prefix older than the window must recompute cold
+            // rather than restore uninitialized page slots.
+            if(cached&&!ranks[0]->can_restore(std::max(0,cached-d::W),cached))cached=0;
         }
         bool directed=ranks.front()->directed;
         require(!directed||(mesh.nr==1&&test.mode=="graph"&&!getenv("GLIMMER_TEACHER")&&
@@ -879,6 +904,12 @@ struct Session {
             }
         };
         double begin=now();
+        // Live prefill progress for the Monitor. Only the stdio server
+        // (resident request) can answer while a completion is in flight.
+        auto report_prefill=[&](int done){
+            if(!resident)return;
+            cout<<"{\"prefill\":["<<done<<","<<p<<"],\"elapsed_s\":"<<(now()-begin)<<"}"<<std::endl;
+        };
         if(mesh.nr>1)cerr<<"captured; prefill "<<chunks<<" full chunks + "<<last<<" rows\n";
         // All supported widths divide the draft window. Copy each
         // complete window before the next chunk can wrap over it.
@@ -894,7 +925,9 @@ struct Session {
             capture_taps();
             int end=cached+std::min(i+1,chunks)*batch+std::max(0,i+1-chunks)*16;
             if(resident&&end-saved==d::W)snapshot(end);
-            if(i==0||i%8==7){sync();if(!i)mesh.verify();}
+            sync();
+            if(!i)mesh.verify();
+            report_prefill(end);
         }
         sync();
         each([&](Rank& r){
@@ -909,6 +942,7 @@ struct Session {
             r.profiling=false;
         });
         sync();
+        report_prefill(p);
         capture_taps();
         if(mesh.nr>1)cerr<<"prefill complete\n";
         if(resident){
@@ -1057,7 +1091,7 @@ int main(int argc,char** argv){
         vector<Case> tests;int cap=32;
         if(serve){
             require(devices==1||devices==2||devices==4,"invalid device count");
-            require(capacity>=32&&capacity<=65536,"capacity must be in [32,65536]");
+            require(capacity>=32&&capacity<=131072,"capacity must be in [32,131072]");
             require(!getenv("GLIMMER_TEACHER")&&!getenv("GLIMMER_AUDIT")&&!getenv("GLIMMER_PP_SAVE")
                     &&!env("GLIMMER_REPLAY_ACCEPTANCE",0),"disable diagnostics for stdio");
             if(devices>1)setenv("GLIMMER_DRAFT_TP","2",0);

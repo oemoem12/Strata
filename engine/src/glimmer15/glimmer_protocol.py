@@ -19,6 +19,35 @@ def function_name(tool):
     fail("expected a function with a valid, non-reserved name")
 
 
+MEDIA_PARTS = ("image_url", "image", "input_image", "file", "input_file",
+               "audio", "input_audio")
+
+
+def content_text(content):
+    """Flatten OpenAI/Anthropic text parts into one string. Returns None when
+    content is not a string or a nonempty list of parts."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list) or not content:
+        return None
+    texts = []
+    for part in content:
+        if isinstance(part, str):
+            texts.append(part)
+            continue
+        if not isinstance(part, dict):
+            fail("expected text messages")
+        kind = part.get("type")
+        if kind in MEDIA_PARTS:
+            fail("media input is not supported; send text messages")
+        text = part.get("text")
+        if kind in ("text", "input_text", "output_text", None) and isinstance(text, str):
+            texts.append(text)
+        else:
+            fail("unsupported message content part")
+    return "".join(texts)
+
+
 def history(messages):
     if not isinstance(messages, list) or not messages:
         fail("expected nonempty messages")
@@ -27,7 +56,8 @@ def history(messages):
         if not isinstance(m, dict) or m.get("role") not in (
                 "system", "developer", "user", "assistant", "tool"):
             fail("invalid message role")
-        role, body = m["role"], m.get("content")
+        role, raw = m["role"], m.get("content")
+        body = None if raw is None else content_text(raw)
         out = dict(role=role, content=body)
         if role == "assistant":
             thought = m.get("reasoning_content") or m.get("reasoning")
@@ -65,7 +95,12 @@ def history(messages):
             if not isinstance(name, str) or not name:
                 fail("tool result needs a name or matching tool_call_id")
             out["name"] = name
-        if not isinstance(body, str) and not (body is None and out.get("tool_calls")):
+        if role == "assistant":
+            if body is None and not (out.get("tool_calls") or out.get("reasoning_content")):
+                fail("expected text messages")
+            if body is None:
+                out["content"] = ""
+        elif not isinstance(body, str):
             fail("expected text messages")
         result.append(out)
     return result

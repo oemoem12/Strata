@@ -84,6 +84,25 @@ test('real-mode Monitor fills engine-request stats into host serving rows that o
  assert.equal(scopedMonitor({...live,requests:[]},runtime,'all',serving).requests[0].tokensIn,null);
 });
 
+test('real-mode Monitor keeps engine requests made straight to the engine API',()=>{
+ // A LAN or curl call to the engine (port 18000) never opens a host serving row. The engine's
+ // /metrics requests are the only record, and the Monitor's speed card needs them as the last request.
+ const finishedAt=new Date('2026-12-20T11:12:01.000Z').toISOString();
+ const reported=[{id:'engine-9',at:finishedAt,state:'done',tokensIn:155,tokensOut:151,cachedTokens:0,tps:131.1,promptTps:338.5,durationMs:1661,finishReason:'stop',usageSource:'reported',model:'muse-glimmer'}];
+ const live={phase:'idle',telemetry:{context:'reported'},context:{usedTokens:1024,maxTokens:131072,pct:1},hardware:{ramUsedGb:8},history:[],totals:{tokensIn:155,tokensOut:151,requests:1},requests:reported};
+ const runtime={mode:'real',instances:[],capabilities:{multipleModels:false}};
+ const scoped=scopedMonitor(live,runtime,'all',[]);
+ assert.equal(scoped.requests.length,1);
+ assert.equal(scoped.requests[0].id,'engine-9');
+ assert.equal(scoped.requests[0].tps,131.1);
+ assert.equal(scoped.requests[0].tokensOut,151);
+ assert.equal(scoped.requests[0].at,new Date(Date.parse(finishedAt)-1661).toISOString());
+ // A host row that already carries stats claims its engine row instead of duplicating it.
+ const withStats=[{id:'req_host',at:scoped.requests[0].at,state:'done',tokensIn:155,tokensOut:151,tps:131.1,durationMs:1661,usageSource:'reported'}];
+ assert.equal(scopedMonitor(live,runtime,'all',withStats).requests.length,1);
+ assert.equal(scopedMonitor(live,runtime,'all',withStats).requests[0].id,'req_host');
+});
+
 test('changed settings reload only the matching instance and keep its routing identity',()=>{
  const {service,load,setLog}=fixture();const a=load(['gpu-a']).instance,b=load(['gpu-b']).instance;
  const changed={...config,beginner:{contextLength:'64k'}};

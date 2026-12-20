@@ -73,7 +73,8 @@ async function pollExternalMetrics() {
   if (!url || externalPending) return;
   externalPending = true;
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(1500) });
+    const key = process.env.STRATA_SERVER_KEY?.trim();
+    const res = await fetch(url, { headers: key ? { authorization: `Bearer ${key}` } : undefined, signal: AbortSignal.timeout(1500) });
     if (!res.ok) throw new Error(String(res.status));
     const dashboard = await res.json();
     // The same identity check the supervisor uses: engine + live mean a Strata dashboard, not an arbitrary JSON.
