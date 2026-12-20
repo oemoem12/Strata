@@ -5,10 +5,11 @@ import json
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -19,6 +20,120 @@ from glimmer_protocol import Channels, Policy, fail, history
 
 MODEL = "muse-glimmer"
 EFFORTS = ("low", "medium", "high", "xhigh")
+
+
+class Telemetry:
+    """Live engine readings for Strata's monitor, in the shape its dashboard expects.
+
+    The host polls /metrics every second while the Monitor is open. Everything here is
+    measured from the runner's own timings and token counts; nothing is invented. The
+    lock lets the poll read a consistent snapshot while a completion updates it.
+    """
+
+    MAX_REQUESTS = 200
+    MAX_HISTORY = 60
+
+    def __init__(self, capacity):
+        self.lock = threading.Lock()
+        self.capacity = capacity
+        self.state = "idle"
+        self.prompt_read = 0
+        self.prompt_total = 0
+        self.generated = 0
+        self.max_tokens = 0
+        self.tok_s = 0.0
+        self.prefill_tok_s_mean = 0.0
+        self.running = 0
+        self.queued = 0
+        self.requests = []
+        self.totals = dict(requests=0, prompt_tokens=0, output_tokens=0, reused=0,
+                           prompt_ms=0, decode_ms=0, since=time.time())
+        self.history = {"tok_s": [], "prefill_tok_s_mean": [], "gpu_util": [],
+                        "cpu": [], "ram_used": [], "gpu_mem_used": []}
+        self._decode_start = 0.0
+
+    def begin(self, prompt_tokens, max_tokens):
+        with self.lock:
+            self.state = "generating"
+            self.prompt_read = prompt_tokens
+            self.prompt_total = prompt_tokens
+            self.generated = 0
+            self.max_tokens = max_tokens
+            self.tok_s = 0.0
+            self.prefill_tok_s_mean = 0.0
+            self.running = 1
+            self._decode_start = 0.0
+
+    def progress(self, generated):
+        """Update the live decode speed from emitted tokens. The runner emits in batches, so the
+        first batch starts the clock; the reading refines with each batch instead of jumping only
+        at the end of the request."""
+        with self.lock:
+            now = time.monotonic()
+            if not self._decode_start:
+                self._decode_start = now
+            self.generated = generated
+            elapsed = now - self._decode_start
+            if elapsed > 0.05:
+                self.tok_s = generated / elapsed
+            self.state = "generating"
+
+    def finish(self, row, usage, finish_reason):
+        """Record one finished request from the runner's own timings and usage."""
+        with self.lock:
+            prompt_tokens = usage.get("prompt_tokens") or 0
+            output_tokens = usage.get("completion_tokens") or 0
+            reused = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+            pp_s = float(row.get("pp_s") or 0)
+            seconds = float(row.get("seconds") or 0)
+            wall_s = float(row.get("wall_s") or seconds)
+            prompt_ms = pp_s * 1000
+            decode_ms = seconds * 1000
+            tok_s = float(row.get("tok_s") or 0)
+            prefill_tps = prompt_tokens / pp_s if pp_s > 0 else 0.0
+            self.requests.insert(0, dict(
+                id=row.get("id"), time=time.time(), prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens, reused=reused, decode_tok_s=tok_s,
+                prompt_ms=prompt_ms, hit_rate=None, pcie_share=None,
+                duration_s=wall_s, finish=finish_reason,
+                engine_generated=output_tokens, decode_ms=decode_ms))
+            del self.requests[self.MAX_REQUESTS:]
+            t = self.totals
+            t["requests"] += 1
+            t["prompt_tokens"] += prompt_tokens
+            t["output_tokens"] += output_tokens
+            t["reused"] += reused
+            t["prompt_ms"] += prompt_ms
+            t["decode_ms"] += decode_ms
+            self.history["tok_s"].append(tok_s)
+            self.history["prefill_tok_s_mean"].append(prefill_tps)
+            for series in self.history.values():
+                del series[:-self.MAX_HISTORY]
+            self.state = "idle"
+            self.prompt_read = 0
+            self.prompt_total = 0
+            self.generated = 0
+            self.max_tokens = 0
+            self.running = 0
+            self.tok_s = 0.0
+            self.prefill_tok_s_mean = 0.0
+            self._decode_start = 0.0
+
+    def snapshot(self, requests=False):
+        """Return the dashboard JSON the host's parseEngineMetrics recognises."""
+        with self.lock:
+            result = dict(
+                engine=dict(model=MODEL, max_context=self.capacity),
+                live=dict(state=self.state, prompt_read=self.prompt_read,
+                          prompt_total=self.prompt_total, generated=self.generated,
+                          max_tokens=self.max_tokens, tok_s=self.tok_s,
+                          prefill_tok_s_mean=self.prefill_tok_s_mean,
+                          running=self.running, queued=self.queued),
+                history={key: list(values) for key, values in self.history.items()},
+                totals=dict(self.totals))
+            if requests:
+                result["requests"] = [dict(r) for r in self.requests]
+            return result
 
 
 class ChatFormat:
@@ -59,8 +174,9 @@ class ChatFormat:
 
 
 class Runner:
-    def __init__(self, args):
+    def __init__(self, args, telemetry=None):
         self.args = args
+        self.telemetry = telemetry
         self.format = ChatFormat(args.model_dir)
         cmd = [str(args.runner.resolve()), str(args.model_dir), "--serve-stdio",
                "--gpus", str(args.gpus), "--capacity", str(args.capacity)]
@@ -134,6 +250,10 @@ class Runner:
 
         channels = Channels(policy, chunk)
         decoder = DecodeStream(skip_special_tokens=False)
+        telemetry = self.telemetry
+        if telemetry:
+            telemetry.begin(len(ids), limit)
+        emitted = 0
         self.proc.stdin.write(json.dumps(params, allow_nan=False) + "\n")
         row = self.read()
         if "error" in row:
@@ -145,11 +265,17 @@ class Runner:
             while "delta" in row:
                 text = "".join(decoder.step(self.format.tok, i) or "" for i in row["delta"])
                 channels.feed(text)
+                emitted += len(row["delta"])
+                if telemetry:
+                    telemetry.progress(emitted)
                 if feedback:
                     self.proc.stdin.write("stop\n" if channels.stopped else "next\n")
                 row = self.read()
         finally:
             while "delta" in row and self.proc.poll() is None:
+                emitted += len(row["delta"])
+                if telemetry:
+                    telemetry.progress(emitted)
                 if feedback:
                     self.proc.stdin.write("stop\n")
                 row = self.read()
@@ -161,6 +287,8 @@ class Runner:
                      total_tokens=len(ids) + len(output),
                      prompt_tokens_details=dict(cached_tokens=row["cached_tokens"]))
         row["prefill_ms"] = row["pp_s"] * 1000
+        if telemetry:
+            telemetry.finish(row, usage, finish)
         if stream:
             chunk({}, finish)
             if opts.get("include_usage"):
@@ -198,9 +326,27 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             ok = self.server.runner.proc.poll() is None
             self.reply(200 if ok else 503, {"status": "ok" if ok else "offline"})
+        elif self.path == "/v1/status":
+            # The app host adopts this worker when /v1/status answers with
+            # service "strata" (see app/host/server/inference.mjs).
+            runner = self.server.runner
+            ok = runner.proc.poll() is None
+            self.reply(200 if ok else 503, dict(
+                service="strata",
+                model=MODEL,
+                context=dict(native=runner.args.capacity),
+                loaded=ok,
+                dialects=[],
+            ))
         elif self.path == "/v1/models":
             self.reply(200, dict(object="list", data=[
                 dict(id=MODEL, object="model", created=0, owned_by="local")]))
+        elif self.path == "/metrics" or self.path.startswith("/metrics?"):
+            # Strata's host polls this for the Monitor. `?requests=all` adds the finished
+            # request history; a plain poll stays small. The shape is the original Strata
+            # dashboard, which the host's parseEngineMetrics recognises without estimating.
+            with_requests = "requests=all" in self.path
+            self.reply(200, self.server.telemetry.snapshot(requests=with_requests))
         else:
             self.error(404, "unknown endpoint")
 
@@ -226,7 +372,8 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", 0))
             if not 0 < size <= 1048576:
                 fail("expected 1 to 1048576 bytes")
-            result = self.server.runner.complete(json.loads(self.rfile.read(size)), event)
+            with self.server.run_lock:
+                result = self.server.runner.complete(json.loads(self.rfile.read(size)), event)
             if started:
                 return event(None)
         except (ValueError, RecursionError) as exc:
@@ -284,13 +431,18 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18000)
     args = parser.parse_args()
-    runner = Runner(args)
+    telemetry = Telemetry(args.capacity)
+    runner = Runner(args, telemetry)
     try:
         if args.command == "chat":
             chat(runner, args.prompt)
         else:
-            with HTTPServer((args.host, args.port), Handler) as server:
+            with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+                # One runner has one stdio pipe: completions must not overlap. The metrics
+                # GET has no runner work, so it still answers while a completion streams.
+                server.run_lock = threading.Lock()
                 server.runner = runner
+                server.telemetry = telemetry
                 print(f"Serving on {server.server_address}", file=sys.stderr, flush=True)
                 server.serve_forever()
     finally:

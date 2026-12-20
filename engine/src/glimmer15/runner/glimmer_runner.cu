@@ -23,6 +23,7 @@
 #include <omp.h>
 #include <exception>
 #include <cstdlib>
+#include <unistd.h> // setenv (wincompat shim on Windows)
 
 namespace {
 using namespace glimmer;

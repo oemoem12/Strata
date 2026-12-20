@@ -174,7 +174,11 @@ void round_test(){
     CU(cudaStreamDestroy(st));CU(cudaFreeHost(host));
     puts("synthetic five-layer graph three replays and tap padding OK");
 }
+#ifdef _WIN32
+#include "win_pthread.h"
+#else
 #include <pthread.h>
+#endif
 using Clock=std::chrono::steady_clock;
 struct Lane {
     Device<float> src{M*H},dst{M*H},a{16},b{16},paired{M*H},pb{16};

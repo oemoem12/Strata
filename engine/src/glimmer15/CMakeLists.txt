@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 project(strata_glimmer15 LANGUAGES CXX)
+if(WIN32)
+  # nvcc's link step defaults to the static CRT (libcmt + oldnames); compile the
+  # C++ sources with the matching runtime so /MD dllimport symbols resolve.
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(GLIMMER_CUDA "Build CUDA 13 objects without running any CUDA program" ON)
@@ -7,13 +12,37 @@ set(MODELS "" CACHE PATH "Root with packed-int4{,-assistant}")
 set(JSON_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 find_package(OpenSSL REQUIRED)
 find_package(OpenMP REQUIRED)
+# Windows/MSVC compatibility: map GCC-style host flags and link libs to MSVC equivalents.
+if(MSVC)
+  set(GLIMMER_OMP_HOST "-Xcompiler=/openmp")
+  set(GLIMMER_GOMP_LIB "")
+  set(GLIMMER_CRYPTO_LIB "$<TARGET_FILE:OpenSSL::Crypto>")
+  set(GLIMMER_FFP "")
+  # Release static CRT lacks _CrtDbgReport*; provide a stub for the nvcc links.
+  add_library(crtdbg_stub STATIC wincompat/crt_stub.cpp)
+  set(GLIMMER_CRSTUB "$<TARGET_FILE:crtdbg_stub>")
+else()
+  set(GLIMMER_OMP_HOST "-Xcompiler=-fopenmp")
+  set(GLIMMER_GOMP_LIB "-lgomp")
+  set(GLIMMER_CRYPTO_LIB "-lcrypto")
+  set(GLIMMER_FFP "-Xcompiler=-ffp-contract=off")
+  set(GLIMMER_CRSTUB "")
+endif()
+if(WIN32)
+  # POSIX header shims (mmap, spawn, wait, unistd, fcntl, stat) for Windows.
+  include_directories(${CMAKE_CURRENT_SOURCE_DIR}/wincompat)
+endif()
 add_library(glimmer_weights glimmer/weights/loader.cpp glimmer/weights/repack.cpp)
 target_include_directories(glimmer_weights PUBLIC . PRIVATE ${JSON_INCLUDE})
 target_link_libraries(glimmer_weights PRIVATE OpenSSL::Crypto PUBLIC OpenMP::OpenMP_CXX)
-target_compile_options(glimmer_weights PRIVATE -Wall -Wextra -Wpedantic)
+if(NOT MSVC)
+  target_compile_options(glimmer_weights PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 add_executable(check_weights tests/reference/check.cpp)
 target_link_libraries(check_weights PRIVATE glimmer_weights)
-target_compile_options(check_weights PRIVATE -Wall -Wextra -ffp-contract=off)
+if(NOT MSVC)
+  target_compile_options(check_weights PRIVATE -Wall -Wextra -ffp-contract=off)
+endif()
 add_executable(check_layout tests/reference/layout.cpp)
 target_link_libraries(check_layout PRIVATE glimmer_weights)
 enable_testing()
@@ -41,6 +70,9 @@ if(GLIMMER_CUDA)
   get_filename_component(bin ${NVCC} DIRECTORY)
   file(GLOB attn_headers CONFIGURE_DEPENDS glimmer/kernels/attn*.cuh)
   set(flags -arch=sm_86 -std=c++17 -I${bin}/../include/cccl -I${CMAKE_CURRENT_SOURCE_DIR} -Xptxas=-v)
+  if(WIN32)
+    list(APPEND flags -I${CMAKE_CURRENT_SOURCE_DIR}/wincompat)
+  endif()
   add_custom_command(OUTPUT runtime.o COMMAND ${NVCC} ${flags} -c ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/runtime/base.cu -o runtime.o
     DEPENDS glimmer/runtime/base.cu glimmer/runtime/graph.cuh glimmer/runtime/transport.cuh glimmer/draft/conv.cuh glimmer/weights/layout.hpp)
   add_custom_command(OUTPUT glimmer_probe COMMAND ${NVCC} ${flags} -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/runtime/probe.cu -o glimmer_probe
@@ -52,9 +84,9 @@ if(GLIMMER_CUDA)
     COMMAND ${NVCC} ${flags} -O3 -c ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/kernels/linear.cu -o linear.o
     DEPENDS glimmer/kernels/linear.cu glimmer/kernels/linear_turbo.cuh glimmer/kernels/linear_narrow.cuh glimmer/kernels/linear_prefill.cuh glimmer/kernels/linear.cuh glimmer/weights/layout.hpp)
   add_custom_command(OUTPUT test_block_b_linear
-    COMMAND ${NVCC} ${flags} -O3 -I${JSON_INCLUDE} -Xcompiler=-ffp-contract=off -L${bin}/../lib
+    COMMAND ${NVCC} ${flags} -O3 -I${JSON_INCLUDE} ${GLIMMER_FFP} -L${bin}/../lib
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_block_b_linear.cu linear.o $<TARGET_FILE:glimmer_weights>
-      -lgomp -lcrypto -o test_block_b_linear
+      ${GLIMMER_GOMP_LIB} ${GLIMMER_CRYPTO_LIB} ${GLIMMER_CRSTUB} -o test_block_b_linear
     DEPENDS tests/test_block_b_linear.cu tests/parity/dense_replay.cuh glimmer/kernels/linear.cuh linear.o glimmer_weights)
   add_custom_target(block_b ALL DEPENDS test_block_b_linear)
 endif()
@@ -69,7 +101,7 @@ if(GLIMMER_CUDA)
     list(APPEND c_objects ${name}.o)
   endforeach()
   add_custom_command(OUTPUT test_block_c_target
-    COMMAND ${NVCC} ${flags} -O3 -I${JSON_INCLUDE} -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_block_c_target.cu ${c_objects} -o test_block_c_target
+    COMMAND ${NVCC} ${flags} -O3 -I${JSON_INCLUDE} -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_block_c_target.cu ${c_objects} ${GLIMMER_CRSTUB} -o test_block_c_target
     DEPENDS tests/test_block_c_target.cu tests/parity/fast_control.cuh ${c_objects})
   add_custom_target(block_c ALL DEPENDS test_block_c_target)
 endif()
@@ -83,7 +115,7 @@ if(GLIMMER_CUDA)
     list(APPEND de_objects ${obj}.o)
   endforeach()
   add_custom_command(OUTPUT tp_probe COMMAND ${NVCC} ${flags} -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/tp/tp_probe.cu -o tp_probe DEPENDS glimmer/tp/tp_probe.cu)
-  add_custom_command(OUTPUT test_block_de COMMAND ${NVCC} ${flags} -L${bin}/../lib ${de_objects} -o test_block_de DEPENDS ${de_objects})
+  add_custom_command(OUTPUT test_block_de COMMAND ${NVCC} ${flags} -L${bin}/../lib ${de_objects} ${GLIMMER_CRSTUB} -o test_block_de DEPENDS ${de_objects})
   add_custom_target(block_de ALL DEPENDS test_block_de tp_probe)
 endif()
 
@@ -103,8 +135,8 @@ if(GLIMMER_CUDA)
   set(inference_objects ${de_objects} pp_linear.o pp_transport.o)
   list(REMOVE_ITEM inference_objects test_block_de.o)
   add_custom_command(OUTPUT glimmer_runner
-    COMMAND ${NVCC} ${flags} -O3 -Xcompiler=-fopenmp -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/runner/glimmer_runner.cu
-      linear.o ${c_objects} ${inference_objects} $<TARGET_FILE:glimmer_weights> $<TARGET_FILE:glimmer_host> -lgomp -lcrypto ${lt_link} -o glimmer_runner
+    COMMAND ${NVCC} ${flags} -O3 ${GLIMMER_OMP_HOST} -L${bin}/../lib ${CMAKE_CURRENT_SOURCE_DIR}/runner/glimmer_runner.cu
+      linear.o ${c_objects} ${inference_objects} $<TARGET_FILE:glimmer_weights> $<TARGET_FILE:glimmer_host> ${GLIMMER_GOMP_LIB} ${GLIMMER_CRYPTO_LIB} ${GLIMMER_CRSTUB} ${lt_link} -o glimmer_runner
     DEPENDS glimmer_host runner/control.hpp runner/request.hpp runner/glimmer_runner.cu runner/prefill_bench.cuh ${pp_headers} glimmer/kernels/linear.cuh glimmer/weights/weights.hpp
       ${de_headers} glimmer/target/target_engine.hpp linear.o ${c_objects} ${inference_objects} glimmer_weights)
   add_custom_target(runner ALL DEPENDS glimmer_runner tp_probe)

@@ -1,14 +1,26 @@
 #include "weights.hpp"
 #include <cstring>
 #include <cstdlib>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include <stdexcept>
 namespace glimmer {
+#ifdef _WIN32
+void AlignedFree::operator()(void* ptr)const noexcept {_aligned_free(ptr);}
+template<class T> static T* aligned(size_t n){
+    void* p=_aligned_malloc(n*sizeof(T),128);
+    if(!p)throw std::bad_alloc();
+    return static_cast<T*>(p);
+}
+#else
 void AlignedFree::operator()(void* ptr)const noexcept {std::free(ptr);}
 template<class T> static T* aligned(size_t n){
     void* p=nullptr;
     if(posix_memalign(&p,128,n*sizeof(T)))throw std::bad_alloc();
     return static_cast<T*>(p);
 }
+#endif
 Packed pack(Matrix m,Slice s){
     if(m.n<=0||m.n>202048||m.k<=0||m.k>33280||m.k%256||
        s.row<0||s.n<=0||s.row>m.n-s.n||s.col<0||s.k<=0||s.col>m.k-s.k||

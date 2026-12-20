@@ -57,6 +57,38 @@ const state = {
   telemetry: { throughput: 'estimated', thermals: 'estimated', memory: 'estimated', ttftMs: null },
 };
 
+/**
+ * A Strata worker named by STRATA_SERVER_URL is not one the supervisor starts, so supervisor.status()
+ * never carries its metrics. Poll that worker's /metrics directly for the Monitor. The dashboard it
+ * returns is the same shape the supervisor's engine returns, so it goes through originalDashboard().
+ */
+let externalDashboard = null, externalPending = false, externalAt = 0;
+function externalMetricsUrl() {
+  const raw = process.env.STRATA_SERVER_URL?.trim();
+  if (!raw) return null;
+  try { return `${new URL(raw).origin}/metrics?requests=all`; } catch { return null; }
+}
+async function pollExternalMetrics() {
+  const url = externalMetricsUrl();
+  if (!url || externalPending) return;
+  externalPending = true;
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(1500) });
+    if (!res.ok) throw new Error(String(res.status));
+    const dashboard = await res.json();
+    // The same identity check the supervisor uses: engine + live mean a Strata dashboard, not an arbitrary JSON.
+    if (!dashboard?.engine || !dashboard?.live) throw new Error('Unrecognized engine metrics');
+    externalDashboard = dashboard;
+    externalAt = Date.now();
+  } catch {
+    // An engine that is busy or stopping simply has no fresh dashboard right now. Keep the last
+    // one for a short grace period so a slow poll does not blank the cards between samples.
+    if (Date.now() - externalAt > 5000) externalDashboard = null;
+  } finally {
+    externalPending = false;
+  }
+}
+
 let hubRef = null;
 let hwCache = null;
 let ticker = null;
@@ -73,6 +105,7 @@ export function watch() {
   const wasIdle = Date.now() >= watchedUntil;
   watchedUntil = Date.now() + WATCH_MS;
   if (wasIdle) sensorsAt = 0;                                    // opening the Monitor after a quiet spell reads the card at once
+  void pollExternalMetrics();                                    // same: read the external worker's speed/context on the first frame
 }
 export function setLiveProbe(probe) { liveProbe = typeof probe === 'function' ? probe : () => false; }
 let systemReading=null;
@@ -130,6 +163,8 @@ function approach(current, target, factor = 0.22) {
 
 function tick() {
   const now=Date.now();
+  /* Poll the external Strata worker each tick; pollExternalMetrics de-duplicates and keeps the last dashboard on a transient miss. */
+  void pollExternalMetrics();
   const isLive=supervisor.status().running||!!liveProbe();
   const isWatched=now<watchedUntil;
   const hasClients=!hubRef||hubRef.size>0;
@@ -259,7 +294,13 @@ export function snapshot() {
       logCount: engine.logCount,
     },
   };
-  return engine.running&&engineMetrics.source==='engine'&&engineMetrics.dashboard?originalDashboard(engineMetrics.dashboard,cachedHardware()??hwCache,result):result;
+  if (engine.running && engineMetrics.source === 'engine' && engineMetrics.dashboard)
+    return originalDashboard(engineMetrics.dashboard, cachedHardware() ?? hwCache, result);
+  /* An external Strata worker (STRATA_SERVER_URL) is not supervised: its dashboard is the only
+     source of its speed and context. Prefer it over the host's own phase/totals when present. */
+  if (externalDashboard)
+    return originalDashboard(externalDashboard, cachedHardware() ?? hwCache, result);
+  return result;
 }
 
 export function setContextMax(max) {

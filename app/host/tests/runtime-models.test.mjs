@@ -59,6 +59,31 @@ test('Monitor keeps per-model requests/context separate and host RAM readings sh
  const all=scopedMonitor(live,service.state(),'all',requests);assert.equal(all.context.maxTokens,0);assert.equal(all.totals.requests,2);assert.equal(all.totals.tokensOut,23);
 });
 
+test('real-mode Monitor fills engine-request stats into host serving rows that only carry timing',()=>{
+ // An external engine's chat stream gives the host no usage: its serving row has only a start
+ // time and duration. The engine's /metrics row has the full statistics. completion time is
+ // start + duration, which is how the two get paired (values from a real Glimmer request).
+ const startedAt=Date.parse('2026-12-20T05:07:30.603Z');
+ const durationMs=32129;
+ const serving=[{id:'req_host',at:new Date(startedAt).toISOString(),state:'done',tokensIn:null,tokensOut:null,tps:null,durationMs,usageSource:'unavailable'}];
+ const reported=[{id:'engine-1',at:new Date(startedAt+durationMs).toISOString(),state:'done',tokensIn:478,tokensOut:1568,cachedTokens:0,tps:50.04,promptTps:689.6,durationMs,finishReason:'stop',usageSource:'reported'}];
+ const live={phase:'idle',telemetry:{context:'reported'},context:{usedTokens:2046,maxTokens:12288,pct:16.7},hardware:{ramUsedGb:8},history:[],totals:{tokensIn:478,tokensOut:1568,requests:1},requests:reported};
+ const runtime={mode:'real',instances:[],capabilities:{multipleModels:false}};
+ const scoped=scopedMonitor(live,runtime,'all',serving);
+ assert.equal(scoped.requests.length,1);
+ assert.equal(scoped.requests[0].tokensIn,478);
+ assert.equal(scoped.requests[0].tokensOut,1568);
+ assert.equal(scoped.requests[0].cachedTokens,0);
+ assert.equal(scoped.requests[0].tps,50.04);
+ assert.equal(scoped.requests[0].durationMs,durationMs);
+ assert.equal(scoped.requests[0].usageSource,'reported');
+ // A serving row that already has stats is not overwritten by the engine's value.
+ const withStats=[{...serving[0],tokensIn:1,tokensOut:2,tps:3}];
+ assert.equal(scopedMonitor(live,runtime,'all',withStats).requests[0].tokensIn,1);
+ // Without engine rows the host log is returned unchanged.
+ assert.equal(scopedMonitor({...live,requests:[]},runtime,'all',serving).requests[0].tokensIn,null);
+});
+
 test('changed settings reload only the matching instance and keep its routing identity',()=>{
  const {service,load,setLog}=fixture();const a=load(['gpu-a']).instance,b=load(['gpu-b']).instance;
  const changed={...config,beginner:{contextLength:'64k'}};

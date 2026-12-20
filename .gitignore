@@ -127,3 +127,10 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# local Windows port probes and agent session memory (never committed)
+/probe*.cpp
+/probe*.exe
+/probe*.obj
+/probe*.txt
+/.workbuddy/
