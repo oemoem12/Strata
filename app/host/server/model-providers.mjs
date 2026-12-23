@@ -206,7 +206,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
         : { model: model.id, messages: [...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []), ...messages], stream: true, ...(['openai', 'deepseek', 'openrouter', 'google', 'moonshotai'].includes(connection.provider) ? { stream_options: { include_usage: true } } : {}) };
     // Match the native composer's effort names. Unknown support and other protocols keep provider defaults.
     const choice = typeof thinking === 'string' ? thinking.toLowerCase() : '';
-    const efforts = connectionReasoningEfforts(connection, { reasoning: model.reasoning ?? knownThinks(connection, model.id) });
+    const efforts = connectionReasoningEfforts(connection, { id: model.id, reasoning: model.reasoning ?? knownThinks(connection, model.id) });
     if (efforts && Object.hasOwn(efforts, choice)) {
       const effort = efforts[choice];
       switch (connectionReasoningFormat(connection)) {

@@ -21,7 +21,16 @@ from tokenizers.decoders import DecodeStream
 from glimmer_protocol import Channels, Policy, fail, history
 
 MODEL = "muse-glimmer"
-EFFORTS = ("low", "medium", "high", "xhigh")
+EFFORTS = ("off", "low", "medium", "high", "xhigh")
+EFFORT_ALIASES = {"none": "off", "max": "xhigh", "x-high": "xhigh", "highest": "xhigh"}
+
+
+def normalize_effort(value):
+    key = value.strip().lower() if isinstance(value, str) else value
+    key = EFFORT_ALIASES.get(key, key)
+    if key not in EFFORTS:
+        fail("unsupported reasoning_effort")
+    return key
 
 
 class Telemetry:
@@ -177,9 +186,15 @@ class ChatFormat:
         self.template = env.from_string(source)
 
     def encode(self, messages, effort, date=None, policy=None):
-        if effort not in EFFORTS:
-            fail("unsupported reasoning_effort")
+        effort = normalize_effort(effort)
         policy = policy or Policy({})
+        template_effort = effort
+        if effort == "off":
+            # The template has no off strength. Skip the analysis channel with
+            # the recipient prefix instead and keep the template on its lightest
+            # valid strength.
+            policy.thinking = False
+            template_effort = "low"
         messages = history(messages)
         # The native template has no tool_choice or thinking switch.
         # Restrict available schemas and prime the corresponding recipient.
@@ -191,7 +206,7 @@ class ChatFormat:
             messages.append(dict(role="developer", content="Use at most one function call in this turn."))
         text = self.template.render(
             messages=messages, tools=policy.tools,
-            reasoning_effort=effort, add_generation_prompt=True, bos_token=self.bos,
+            reasoning_effort=template_effort, add_generation_prompt=True, bos_token=self.bos,
             current_date=date or datetime.now(timezone.utc).date().isoformat())
         return self.tok.encode(text + policy.prefix, add_special_tokens=False).ids
 
@@ -257,7 +272,13 @@ class Runner:
         if type(limit) is not int or limit < 1:
             fail("max_tokens must be a positive integer")
         policy = Policy(request)
-        effort = request.get("reasoning_effort", self.args.reasoning_effort)
+        effort = request.get("reasoning_effort")
+        if effort is None:
+            kwargs = request.get("chat_template_kwargs")
+            if isinstance(kwargs, dict):
+                effort = kwargs.get("reasoning_effort")
+        if effort is None:
+            effort = self.args.reasoning_effort
         ids = self.format.encode(request.get("messages"), effort, policy=policy)
         room = self.args.capacity - 16 - len(ids)
         if room < 1:
@@ -350,6 +371,74 @@ class Runner:
             raise
 
 
+class Engine:
+    """Owns the runner process. It can be unloaded, loaded again or stopped over HTTP.
+
+    Unloading closes the runner and frees the graphics memory while the HTTP service stays
+    up; loading starts the runner again with the same arguments; shutdown stops the service.
+    """
+
+    def __init__(self, args, telemetry=None):
+        self.args = args
+        self.telemetry = telemetry
+        self.lock = threading.Lock()
+        self.state = "running"
+        self.runner = Runner(args, telemetry)
+
+    @property
+    def loaded(self):
+        runner = self.runner
+        return runner is not None and runner.proc.poll() is None
+
+    def status(self):
+        loaded = self.loaded
+        state = self.state
+        if state == "running" and not loaded:
+            state = "error"
+        return loaded, state
+
+    def complete(self, request, send=None):
+        with self.lock:
+            if self.runner is None or self.runner.proc.poll() is not None:
+                raise RuntimeError("model is unloaded; load it first")
+            return self.runner.complete(request, send)
+
+    def unload(self):
+        with self.lock:
+            runner, self.runner = self.runner, None
+            self.state = "unloaded"
+            if runner is not None:
+                if self.telemetry:
+                    self.telemetry.abort()
+                runner.close()
+
+    def load(self):
+        with self.lock:
+            if self.runner is not None and self.runner.proc.poll() is None:
+                self.state = "running"
+                return
+            self.state = "loading"
+            try:
+                self.runner = Runner(self.args, self.telemetry)
+                self.state = "running"
+            except Exception:
+                self.runner = None
+                self.state = "unloaded"
+                raise
+
+    def close(self):
+        with self.lock:
+            runner, self.runner = self.runner, None
+            self.state = "stopped"
+            if runner is not None:
+                if self.telemetry:
+                    self.telemetry.abort()
+                try:
+                    runner.close()
+                except Exception:
+                    pass
+
+
 class Handler(BaseHTTPRequestHandler):
     def handle(self):
         try:
@@ -361,6 +450,13 @@ class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.connection.settimeout(30)
+
+    def log_message(self, format, *args):
+        # The Strata host polls /metrics and /v1/status every second; echoing
+        # each request floods the console window. Set GLIMMER_ACCESS_LOG=1 to
+        # get the default access log back when debugging.
+        if os.environ.get("GLIMMER_ACCESS_LOG") == "1":
+            super().log_message(format, *args)
 
     def reply(self, status, body):
         data = json.dumps(body, ensure_ascii=False).encode()
@@ -391,22 +487,25 @@ class Handler(BaseHTTPRequestHandler):
         return bool(supplied) and hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
 
     def do_GET(self):
+        engine = self.server.engine
         if self.path == "/health":
-            ok = self.server.runner.proc.poll() is None
-            self.reply(200 if ok else 503, {"status": "ok" if ok else "offline"})
+            # The service is alive even while the model is unloaded: the launcher uses this to
+            # decide whether another engine is already running on this port.
+            loaded, state = engine.status()
+            self.reply(200, {"status": "ok", "loaded": loaded, "state": state})
             return
         if not self.authorized():
             return self.error(401, "invalid or missing API key")
         if self.path == "/v1/status":
             # The app host adopts this worker when /v1/status answers with
             # service "strata" (see app/host/server/inference.mjs).
-            runner = self.server.runner
-            ok = runner.proc.poll() is None
-            self.reply(200 if ok else 503, dict(
+            loaded, state = engine.status()
+            self.reply(200, dict(
                 service="strata",
                 model=MODEL,
-                context=dict(native=runner.args.capacity),
-                loaded=ok,
+                context=dict(native=engine.args.capacity),
+                loaded=loaded,
+                state=state,
                 dialects=[],
             ))
         elif self.path == "/v1/models":
@@ -424,6 +523,27 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized():
             return self.error(401, "invalid or missing API key")
+        engine = self.server.engine
+        if self.path == "/v1/unload":
+            engine.unload()
+            return self.reply(200, dict(ok=True, loaded=False))
+        if self.path == "/v1/load":
+            try:
+                engine.load()
+            except Exception as exc:
+                return self.error(503, str(exc))
+            return self.reply(200, dict(ok=True, loaded=True))
+        if self.path == "/v1/shutdown":
+            self.reply(200, dict(ok=True))
+            self.close_connection = True
+            server = self.server
+
+            def stop():
+                engine.close()
+                server.shutdown()
+
+            threading.Thread(target=stop, daemon=True).start()
+            return
         if self.path != "/v1/chat/completions":
             return self.error(404, "unknown endpoint")
         started = False
@@ -445,8 +565,7 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", 0))
             if not 0 < size <= 1048576:
                 fail("expected 1 to 1048576 bytes")
-            with self.server.run_lock:
-                result = self.server.runner.complete(json.loads(self.rfile.read(size)), event)
+            result = engine.complete(json.loads(self.rfile.read(size)), event)
             if started:
                 return event(None)
         except (ValueError, RecursionError) as exc:
@@ -506,22 +625,21 @@ def main():
     parser.add_argument("--api-key", default=os.environ.get("GLIMMER_API_KEY") or None)
     args = parser.parse_args()
     telemetry = Telemetry(args.capacity)
-    runner = Runner(args, telemetry)
+    engine = Engine(args, telemetry)
     try:
         if args.command == "chat":
-            chat(runner, args.prompt)
+            chat(engine, args.prompt)
         else:
             with ThreadingHTTPServer((args.host, args.port), Handler) as server:
-                # One runner has one stdio pipe: completions must not overlap. The metrics
-                # GET has no runner work, so it still answers while a completion streams.
-                server.run_lock = threading.Lock()
-                server.runner = runner
+                # One runner has one stdio pipe: completions, unload and load share engine.lock.
+                # The metrics GET does no runner work, so it still answers while a completion streams.
+                server.engine = engine
                 server.telemetry = telemetry
                 server.api_key = args.api_key
                 print(f"Serving on {server.server_address}", file=sys.stderr, flush=True)
                 server.serve_forever()
     finally:
-        runner.close()
+        engine.close()
 
 
 if __name__ == "__main__":

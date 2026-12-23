@@ -250,6 +250,9 @@ export const EFFORT_LEVEL = Object.freeze({ off: 'off', minimal: 'minimal', low:
 export const OPENROUTER_EFFORTS = Object.freeze({ off: 'none', low: 'low', medium: 'medium', high: 'high', max: 'xhigh' });
 export const DEEPSEEK_EFFORTS = Object.freeze({ off: 'none', low: 'low', medium: 'high', high: 'high', max: 'max' });
 const EFFORT_API_LEVELS = Object.freeze({ ...LOCAL_EFFORTS, off: 'none' });
+/** Muse Glimmer 1.5 on an OpenAI-style connection: the model takes none (no thinking), low, medium, high and xhigh; the menu's Max goes out as xhigh. */
+export const GLIMMER_EFFORTS = Object.freeze({ off: 'none', low: 'low', medium: 'medium', high: 'high', max: 'xhigh' });
+const isGlimmerModel = id => /^muse-glimmer/i.test(String(id ?? ''));
 export const REASONING_FORMATS = Object.freeze(['auto', 'default', 'strata', 'deepseek', 'effort']);
 /** Whether a connection is OpenRouter (the catalog entry, or its address), whatever address it is reached at. */
 export const isOpenRouter = conn => conn?.provider === 'openrouter' || (() => { try { return /(^|\.)openrouter\.ai$/i.test(new URL(conn.baseUrl).hostname); } catch { return false; } })();
@@ -265,6 +268,7 @@ export function connectionReasoningEfforts(conn, model) {
   const format = connectionReasoningFormat(conn);
   if (model.reasoning === false || (model.reasoning !== true && conn.reasoningFormat !== format)) return null;
   if (/^hy4-flash/i.test(String(model?.id ?? '')) && (format === 'strata' || format === 'effort')) return HY4_LOCAL_EFFORTS;
+  if (format === 'effort' && isGlimmerModel(model?.id)) return GLIMMER_EFFORTS;
   switch (format) {
     case 'strata': return LOCAL_EFFORTS;
     case 'openrouter': return OPENROUTER_EFFORTS;

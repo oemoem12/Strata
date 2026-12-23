@@ -58,21 +58,27 @@ set "KV_BITS=4"
 rem Streaming context is built in: finished prompt windows spill to host RAM
 rem in 2048-token pages, and each turn restores the longest common token
 rem prefix. No flag is needed -- raising CAPACITY is what lengthens the window.
-rem The runner allows 32-131072. Above 32768 it uses tiled attention and
+rem The runner allows 32-196608. Above 32768 it uses tiled attention and
 rem keeps only the newest 4 host pages (8192 tokens, ~0.5 GB RAM) so a long
-rem prompt no longer pins 59 KiB per token in RAM. At 131072 the CUDA split
-rem workspace needs ~1.5 GB free VRAM; a request needs input + MAX_TOKENS +
-rem 16 draft slots inside CAPACITY (about 122K prompt with MAX_TOKENS=8192).
-rem If the engine reports "insufficient free VRAM", step down to 114688,
-rem 98304 or 65536. Above 131072 needs another code rebuild or smaller
-rem prefill chunks.
-set "CAPACITY=131072"
+rem prompt no longer pins 59 KiB per token in RAM. At 163840 the CUDA split
+rem workspace is about 1.4 GB (startup needs about 1.6 GB free VRAM before
+rem allocating it on the 20 GB card); a request needs input + MAX_TOKENS +
+rem 16 draft slots inside CAPACITY (about 128K prompt with MAX_TOKENS=32768;
+rem the engine shortens the output budget for longer prompts).
+rem If the engine reports "insufficient free VRAM", step down to 131072,
+rem or set GLIMMER_CHUNK=512 before starting this script (halves the split
+rem workspace; 512 is a supported chunk size).
+set "CAPACITY=163840"
 rem Output budget for one reply, INCLUDING hidden thinking. The engine stops
 rem at this token count even if the model is still thinking, which leaves no
-rem visible answer. 8192 leaves room for medium thinking plus the answer.
-rem For xhigh thinking use 16384 (the runner's per-request ceiling).
-set "MAX_TOKENS=8192"
-rem Default reasoning effort: low | medium | high | xhigh.
+rem visible answer. 32768 gives long answers room; a prompt leaves
+rem CAPACITY - prompt - 16 tokens for output, and the engine shortens the
+rem budget automatically when a long prompt leaves less room than this.
+set "MAX_TOKENS=32768"
+rem Default reasoning effort: off | low | medium | high | xhigh.
+rem The chat's Reasoning menu can pick Off/Low/Medium/High/Max per conversation
+rem (sent as none/low/medium/high/xhigh for Muse Glimmer). This value is the
+rem engine default when a client does not ask for one.
 rem This model's template maps low=8, medium=32, high=256, xhigh=512 thinking
 rem strength. xhigh with the old 2048 budget spent every token on thought and
 rem returned "finish=length" with no body. medium is the balanced default.
@@ -134,7 +140,12 @@ if /i "%MODE%"=="chat" (
 )
 
 rem ---------------- console mode ----------------
-rem 1) Engine: start it in its own window unless it already answers.
+rem Both servers run hidden in the background and write to log files, so only
+rem this launcher window is shown. Nothing logs into it.
+set "LOG_DIR=D:\Strata-glimmer\logs"
+if not exist "%LOG_DIR%" mkdir "%LOG_DIR%"
+
+rem 1) Engine: start it in the background unless it already answers.
 curl.exe -s -o nul -w "%%{http_code}" --max-time 3 http://127.0.0.1:%ENGINE_PORT%/health > "%TEMP%\glimmer-health.txt" 2>nul
 set /p ENGINE_CODE=<"%TEMP%\glimmer-health.txt"
 if "!ENGINE_CODE!"=="200" (
@@ -147,7 +158,7 @@ rem would compete for the 20 GB card and can make startup look hung.
 tasklist /FI "IMAGENAME eq glimmer_runner.exe" 2>nul | find /I "glimmer_runner.exe" >nul
 if not errorlevel 1 goto :engine_loading
 echo Starting glimmer engine on port %ENGINE_PORT% (first load verifies ~17 GB of weights, about a minute) ...
-start "Strata Glimmer Engine" cmd /k "cd /d D:\Strata-glimmer\engine\src\glimmer15 && %PYTHON% glimmer_serve.py serve !ENGINE_ARGS! --host %ENGINE_HOST% --port %ENGINE_PORT%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%PYTHON%' -ArgumentList 'glimmer_serve.py serve !ENGINE_ARGS! --host %ENGINE_HOST% --port %ENGINE_PORT%' -WorkingDirectory 'D:\Strata-glimmer\engine\src\glimmer15' -WindowStyle Hidden -RedirectStandardOutput '%LOG_DIR%\engine.out.log' -RedirectStandardError '%LOG_DIR%\engine.err.log'"
 goto :wait_init
 :engine_loading
 echo A glimmer_runner.exe is already starting or serving; waiting for port %ENGINE_PORT% instead of starting another model ...
@@ -156,13 +167,14 @@ echo A glimmer_runner.exe is already starting or serving; waiting for port %ENGI
 rem 2) Wait until the engine answers (up to ~5 minutes).
 set /a WAIT_TRIES=0
 :wait_engine
-timeout /t 5 /nobreak >nul
+ping -n 6 127.0.0.1 >nul
 curl.exe -s -o nul -w "%%{http_code}" --max-time 3 http://127.0.0.1:%ENGINE_PORT%/health > "%TEMP%\glimmer-health.txt" 2>nul
 set /p ENGINE_CODE=<"%TEMP%\glimmer-health.txt"
 if "!ENGINE_CODE!"=="200" goto :host
 set /a WAIT_TRIES+=1
 if !WAIT_TRIES! lss 60 goto :wait_engine
-echo [X] Engine did not become ready in time. Check the "Strata Glimmer Engine" window.
+echo [X] Engine did not become ready in time. See "%LOG_DIR%\engine.err.log".
+type "%LOG_DIR%\engine.err.log" 2>nul
 pause
 goto :end
 
@@ -175,12 +187,16 @@ if "!HOST_CODE!"=="200" (
     goto :open
 )
 echo Starting Strata web UI on http://127.0.0.1:%APP_PORT%/ ...
-start "Strata Console" cmd /k "cd /d D:\Strata-glimmer\app\host && set STRATA_SERVER_URL=http://127.0.0.1:%ENGINE_PORT%&& set STRATA_REAL_ENGINE=1&& set STRATA_SERVER_KEY=%API_KEY%&& set STRATA_PORT=%APP_PORT%&& node server\index.mjs --dist dist"
+set "STRATA_SERVER_URL=http://127.0.0.1:%ENGINE_PORT%"
+set "STRATA_REAL_ENGINE=1"
+set "STRATA_SERVER_KEY=%API_KEY%"
+set "STRATA_PORT=%APP_PORT%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath 'node' -ArgumentList 'server/index.mjs --dist dist' -WorkingDirectory 'D:\Strata-glimmer\app\host' -WindowStyle Hidden -RedirectStandardOutput '%LOG_DIR%\host.out.log' -RedirectStandardError '%LOG_DIR%\host.err.log'"
 
 rem 4) Wait until the host listens, then open the browser.
 set /a WAIT_TRIES=0
 :wait_host
-timeout /t 3 /nobreak >nul
+ping -n 4 127.0.0.1 >nul
 curl.exe -s -o nul -w "%%{http_code}" --max-time 3 http://127.0.0.1:%APP_PORT%/ > "%TEMP%\strata-host.txt" 2>nul
 set /p HOST_CODE=<"%TEMP%\strata-host.txt"
 if "!HOST_CODE!"=="200" goto :open
@@ -188,12 +204,14 @@ set /a WAIT_TRIES+=1
 if !WAIT_TRIES! lss 40 goto :wait_host
 echo [!] Host did not answer on port %APP_PORT% yet - opening the browser anyway.
 :open
-start "" http://127.0.0.1:%APP_PORT%/
+if not defined STRATA_NO_BROWSER start "" http://127.0.0.1:%APP_PORT%/
 echo.
 echo Strata console:  http://127.0.0.1:%APP_PORT%/
 echo Engine API:      http://127.0.0.1:%ENGINE_PORT%/v1/chat/completions
 echo LAN API:         http://[this-PC-LAN-IP]:%ENGINE_PORT%/v1/chat/completions  (ENGINE_HOST=%ENGINE_HOST%)
-echo Keep both windows open; closing the engine window stops inference.
+echo Engine and web UI run hidden in the background; logs are in %LOG_DIR%.
+echo Closing this window does not stop them.
+if not defined STRATA_NO_PAUSE timeout /t 10 >nul
 
 :end
 endlocal

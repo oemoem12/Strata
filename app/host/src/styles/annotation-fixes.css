@@ -698,6 +698,12 @@ html[data-motion='reduced'] .task-tree-row[data-leaving] { opacity: 0; }
 .native-gpu-options input { accent-color:var(--st-accent); }
 .native-gpu-options small { display:block; margin-top:5px; color:var(--st-ink-muted); }
 .native-model-actions { display:flex; gap:16px; justify-content:flex-end; padding-top:4px; }
+/* The external engine card on the Models page (the Glimmer worker Start-Glimmer.bat starts) */
+.native-external { display:flex; flex-direction:column; gap:10px; }
+.native-external__model { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; }
+.native-external__model strong { font-size:18px; letter-spacing:.01em; }
+.native-external__model .small { font-family:var(--st-mono, ui-monospace, monospace); }
+.native-external__actions { display:flex; gap:10px; flex-wrap:wrap; padding-top:2px; }
 /* Load model has no pop-up: what the download is sits beside the button that starts it */
 .native-model-actions { align-items:center; }
 .native-download-size { margin-right:auto; font-variant-numeric:tabular-nums; }

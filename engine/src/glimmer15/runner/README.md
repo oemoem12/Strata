@@ -47,7 +47,7 @@ go to stderr. Close stdin to release all ranks.
 
 Use 1 up to the remaining context as output tokens. Input length plus the output budget plus
 16 speculative slots must fit the configured capacity. Use `--capacity`
-or `--max-context` (32 to 131072, default 12288). Above 32768 the runner uses
+or `--max-context` (32 to 196608, default 12288). Above 32768 the runner uses
 the tiled global attention fallback and checks free VRAM on each device
 before allocating the split workspace. If startup fails, choose a smaller
 capacity. A single RTX 3090 ran a 36864-token input at capacity 65536.

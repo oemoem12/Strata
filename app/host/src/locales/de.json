@@ -3692,5 +3692,13 @@
   "s9215": "„{0}“ aus Ihrer Bibliothek entfernen?",
   "s9216": "Im lokalen Netzwerk teilen",
   "s9217": "Zwischen installierten Engine-Versionen wechseln oder nicht mehr benötigte entfernen.",
-  "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut."
+  "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut.",
+  "s9220": "Externe Engine",
+  "s9221": "Die Glimmer-Engine, die Start-Glimmer.bat startet. Chat und API laufen über sie.",
+  "s9222": "Dienst stoppen",
+  "s9223": "Dienst gestoppt",
+  "s9224": "Starten Sie Start-Glimmer.bat erneut, um den Dienst wieder zu starten.",
+  "s9225": "Den Engine-Dienst stoppen?",
+  "s9226": "Die Engine wird beendet und gibt ihren Grafikspeicher frei. Laufende Antworten brechen ab. Mit Start-Glimmer.bat lässt sie sich wieder starten.",
+  "s9227": "Modell wird geladen… das dauert etwa eine halbe Minute."
 }

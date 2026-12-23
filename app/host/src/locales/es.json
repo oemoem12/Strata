@@ -3692,5 +3692,13 @@
   "s9215": "¿Quitar \"{0}\" de tu biblioteca?",
   "s9216": "Compartir en la red local",
   "s9217": "Cambia entre versiones instaladas del motor o elimina las que no uses.",
-  "s9218": "Hay un modelo en ejecución. Descárgalo primero en Modelos y vuelve a intentarlo."
+  "s9218": "Hay un modelo en ejecución. Descárgalo primero en Modelos y vuelve a intentarlo.",
+  "s9220": "Motor externo",
+  "s9221": "El motor Glimmer que inicia Start-Glimmer.bat. El chat y la API pasan por él.",
+  "s9222": "Detener servicio",
+  "s9223": "Servicio detenido",
+  "s9224": "Vuelve a ejecutar Start-Glimmer.bat para iniciar el servicio.",
+  "s9225": "¿Detener el servicio del motor?",
+  "s9226": "El motor se detiene y libera su memoria gráfica. Las respuestas en curso se interrumpen. Vuelve a ejecutar Start-Glimmer.bat para recuperarlo.",
+  "s9227": "Cargando el modelo… tarda aproximadamente medio minuto."
 }

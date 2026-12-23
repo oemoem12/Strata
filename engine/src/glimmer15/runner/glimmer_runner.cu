@@ -729,7 +729,7 @@ struct Case {
     int width=0,pp_tile=0;
     string pp_method;
     void load(){
-        require(tokens>=2&&tokens<=131072,"invalid output limit");
+        require(tokens>=2&&tokens<=196608,"invalid output limit");
         require(topology=="1"||topology=="2"||topology=="4"||topology=="hybrid","invalid topology");
         require(mode=="serial"||mode=="graph"||(mode=="eager"&&topology=="1"),"invalid mode");
         std::ifstream f(path);require(bool(f),"missing prompt "+path);
@@ -737,7 +737,7 @@ struct Case {
         for(char& c:text)if(c=='['||c==']'||c==',')c=' ';
         std::istringstream ss(text);int v;
         while(ss>>v){require(v>=0&&v<V,"invalid ID");ids.push_back(v);}
-        require(ss.eof()&&!ids.empty()&&ids.size()+tokens+16<=131072,"invalid ID array");
+        require(ss.eof()&&!ids.empty()&&ids.size()+tokens+16<=196608,"invalid ID array");
     }
 };
 struct Session {
@@ -1091,7 +1091,7 @@ int main(int argc,char** argv){
         vector<Case> tests;int cap=32;
         if(serve){
             require(devices==1||devices==2||devices==4,"invalid device count");
-            require(capacity>=32&&capacity<=131072,"capacity must be in [32,131072]");
+            require(capacity>=32&&capacity<=196608,"capacity must be in [32,196608]");
             require(!getenv("GLIMMER_TEACHER")&&!getenv("GLIMMER_AUDIT")&&!getenv("GLIMMER_PP_SAVE")
                     &&!env("GLIMMER_REPLAY_ACCEPTANCE",0),"disable diagnostics for stdio");
             if(devices>1)setenv("GLIMMER_DRAFT_TP","2",0);
