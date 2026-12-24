@@ -262,6 +262,14 @@ class Runner:
                     sys.stderr.flush()
             except (OSError, ValueError):
                 pass
+            if os.environ.get("GLIMMER_DEBUG") == "1":
+                code = self.proc.poll()
+                if code is None:
+                    try:
+                        code = self.proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                print(f"runner stderr closed (exit code {code})", file=sys.stderr, flush=True)
         threading.Thread(target=drain, daemon=True).start()
 
     def read(self):
@@ -633,6 +641,8 @@ class Handler(BaseHTTPRequestHandler):
                 return event(None)
             return self.error(400, str(exc))
         except (RuntimeError, OSError) as exc:
+            if os.environ.get("GLIMMER_DEBUG") == "1":
+                traceback.print_exc()
             if started:
                 return
             return self.error(503, str(exc))

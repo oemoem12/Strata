@@ -29,6 +29,10 @@
 #include <exception>
 #include <cstdlib>
 #include <unistd.h> // setenv (wincompat shim on Windows)
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace {
 using namespace glimmer;
@@ -1304,6 +1308,11 @@ void fit_memory(const Weights& wt,const Weights& dr,int devices,int capacity,con
 }
 #endif
 int main(int argc,char** argv){
+#ifdef _WIN32
+    // The stdio request pipe carries raw BF16 image rows after the JSON line.
+    // In the default text mode a 0x1A byte reads as EOF and CR/LF is folded.
+    _setmode(_fileno(stdin), O_BINARY);
+#endif
     try{
         auto setting=[](const char* name,const char* fallback){
             return string(getenv(name)?getenv(name):fallback);
