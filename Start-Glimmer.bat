@@ -19,7 +19,10 @@ set "MODE=console"
 
 rem ---------------- Python interpreter ----------------
 rem Needs tokenizers>=0.22 and jinja2 (auto-installed if missing).
+rem Prefer the local Python 3.13 install: tokenizers 1.x (from some bundled
+rem interpreters) removed Tokenizer.encode, which glimmer_serve.py uses.
 set "PYTHON=python"
+if exist "D:\Program Files\Python313\python.exe" set "PYTHON=D:\Program Files\Python313\python.exe"
 
 rem ---------------- Model and engine paths ----------------
 rem Model directory: must contain packed-int4\ and packed-int4-assistant\
@@ -58,7 +61,9 @@ set "KV_BITS=4"
 rem Streaming context is built in: finished prompt windows spill to host RAM
 rem in 2048-token pages, and each turn restores the longest common token
 rem prefix. No flag is needed -- raising CAPACITY is what lengthens the window.
-rem The runner allows 32-196608. Above 32768 it uses tiled attention and
+rem The runner allows 32-262144 (new flags: --kv-type q4^|int8^|auto and
+rem --vram-budget 12G; the default for packed INT4 stays 4-bit global KV).
+rem Above 32768 it uses tiled attention and
 rem keeps only the newest 4 host pages (8192 tokens, ~0.5 GB RAM) so a long
 rem prompt no longer pins 59 KiB per token in RAM. At 163840 the CUDA split
 rem workspace is about 1.4 GB (startup needs about 1.6 GB free VRAM before
@@ -91,10 +96,10 @@ rem Vector scale factor; empty = engine default.
 set "CVEC_SCALE="
 
 rem ---------------- Dependency checks ----------------
-%PYTHON% -c "import tokenizers, jinja2" >nul 2>nul
+"%PYTHON%" -c "import tokenizers, jinja2" >nul 2>nul
 if errorlevel 1 (
     echo Installing Python dependencies: tokenizers, jinja2 ...
-    %PYTHON% -m pip install --disable-pip-version-check "tokenizers>=0.22.2" "jinja2>=3.1.6,<4"
+    "%PYTHON%" -m pip install --disable-pip-version-check "tokenizers>=0.22.2" "jinja2>=3.1.6,<4"
     if errorlevel 1 (
         echo [X] Dependency install failed.
         pause
@@ -130,12 +135,12 @@ rem ---------------- serve / chat modes ----------------
 if /i "%MODE%"=="serve" (
     cd /d "D:\Strata-glimmer\engine\src\glimmer15"
     echo Serving OpenAI-compatible API on http://%ENGINE_HOST%:%ENGINE_PORT%/v1 ...
-    %PYTHON% glimmer_serve.py serve !ENGINE_ARGS! --host %ENGINE_HOST% --port %ENGINE_PORT%
+    "%PYTHON%" glimmer_serve.py serve !ENGINE_ARGS! --host %ENGINE_HOST% --port %ENGINE_PORT%
     goto :end
 )
 if /i "%MODE%"=="chat" (
     cd /d "D:\Strata-glimmer\engine\src\glimmer15"
-    %PYTHON% glimmer_serve.py chat !ENGINE_ARGS!
+    "%PYTHON%" glimmer_serve.py chat !ENGINE_ARGS!
     goto :end
 )
 

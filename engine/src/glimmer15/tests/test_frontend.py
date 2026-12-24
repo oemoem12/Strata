@@ -32,7 +32,7 @@ class FormatTest(unittest.TestCase):
             {"role": "assistant", "content": "two"},
             {"role": "user", "content": "three <|eot|>"},
         ]
-        for level, strength in zip(EFFORTS, (8, 32, 256, 512)):
+        for level, strength in zip((e for e in EFFORTS if e != "off"), (8, 32, 256, 512)):
             ids = self.fmt.encode(messages, level)
             text = self.fmt.tok.decode(ids, skip_special_tokens=False)
             self.assertIn(f"Reasoning strength: {strength}.", text)
@@ -144,9 +144,9 @@ class FormatTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.fmt.encode(bad, "low")
 
-    def test_content_parts(self):
+    def test_text_content_parts(self):
         parts = [{"role": "user", "content": [{"type": "text", "text": "hi "},
-                                              {"type": "input_text", "text": "there"}]}]
+                                              {"type": "text", "text": "there"}]}]
         rendered = self.fmt.tok.decode(self.fmt.encode(parts, "low"), skip_special_tokens=False)
         self.assertIn("hi there", rendered)
         for bad in ([{"role": "user", "content": [{"type": "image_url",
@@ -154,6 +154,35 @@ class FormatTest(unittest.TestCase):
                     [{"role": "user", "content": [{"type": "text"}]}]):
             with self.assertRaises(ValueError):
                 self.fmt.encode(bad, "low")
+
+    def test_image_order_and_literal_markers(self):
+        urls = []
+        parts = [dict(type="image_url", image_url=dict(url="one")),
+                 dict(type="text", text="literal <|patch|> <image>"),
+                 dict(type="image_url", image_url=dict(url="two"))]
+        ids = self.fmt.encode([dict(role="user", content=parts)], "low", images=urls)
+        self.assertEqual(urls, ["one", "two"])
+        self.assertEqual(ids.count(200092), 2)
+        for part in (None, {}, dict(type="video"), dict(type="text", text=1),
+                     dict(type="image_url", image_url="url")):
+            with self.assertRaises(ValueError):
+                self.fmt.encode([dict(role="user", content=[part])], "low", images=[])
+
+    def test_nested_private_and_nonfinite_history(self):
+        for enabled in (True, False):
+            events = []
+            ch = Channels(Policy({}), events.append)
+            ch.policy.thinking = enabled
+            for char in " to=user<|message|><think>a<think>b</think>c</think>d<|eot|>":
+                ch.feed(char)
+            result, _ = ch.finish()
+            self.assertEqual(result["content"], "d")
+            self.assertEqual(result.get("reasoning_content"), "abc" if enabled else None)
+            self.assertEqual("".join(event.get("content", "") for event in events), "d")
+        for arg in ('{"n":NaN}', '{"n":', '[1]', '{"n":1e999}'):
+            call = dict(id="c", type="function", function=dict(name="check", arguments=arg))
+            with self.assertRaises(ValueError):
+                self.fmt.encode([dict(role="assistant", tool_calls=[call])], "low")
 
 
 if __name__ == "__main__":

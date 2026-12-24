@@ -25,11 +25,13 @@ static string hexstr(const unsigned char* bytes,int len){
 }
 static shared_ptr<const uint8_t> checked_map(const filesystem::path& dir,Pin f){
     auto path=dir/f.name;
+    // Snapshot entries in the Hugging Face cache point to content blobs.
+    // Validate the opened file, not the name. Do not block on a FIFO.
 #ifdef _WIN32
     const string pathStr=path.string();
     int fd=open(pathStr.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
 #else
-    int fd=open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    int fd=open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NONBLOCK);
 #endif
     check(fd>=0,"open "+path.string());
     struct stat st{};
@@ -102,6 +104,9 @@ static Schema schema(bool draft,map<string,pair<int,int>>& dims){
     return out;
 }
 Weights::Weights(const filesystem::path& dir,bool draft){
+#ifdef GLIMMER_GGUF
+    if(dir.extension()==".gguf"){load_gguf(dir,draft);return;}
+#endif
     map<string,pair<int,int>> dims;
     auto expected=schema(draft,dims);
     J idx;

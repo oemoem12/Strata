@@ -12,6 +12,7 @@ call "d:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliar
 cmake -S "D:\Strata-glimmer\engine\src\glimmer15" -B "D:\Strata-glimmer\engine\src\glimmer15\build" ^
   -DCMAKE_BUILD_TYPE=Release ^
   -DGLIMMER_CUDA=ON ^
+  -DGLIMMER_GGUF=ON ^
   -DCMAKE_CUDA_ARCHITECTURES=86 ^
   -DOPENSSL_ROOT_DIR="C:\Program Files\OpenSSL-Win64" ^
   -DOPENSSL_INCLUDE_DIR="C:\Program Files\OpenSSL-Win64\include" ^

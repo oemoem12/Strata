@@ -1,4 +1,4 @@
-"""Glimmer 1.5 text messages, native recipients and ATEM tool calls."""
+"""Glimmer 1.5 messages, native recipients and ATEM tool calls."""
 import html
 import json
 import re
@@ -19,36 +19,43 @@ def function_name(tool):
     fail("expected a function with a valid, non-reserved name")
 
 
+TEXT_PARTS = ("text", "input_text", "output_text", None)
 MEDIA_PARTS = ("image_url", "image", "input_image", "file", "input_file",
                "audio", "input_audio")
 
 
-def content_text(content):
-    """Flatten OpenAI/Anthropic text parts into one string. Returns None when
-    content is not a string or a nonempty list of parts."""
-    if isinstance(content, str):
-        return content
-    if not isinstance(content, list) or not content:
-        return None
-    texts = []
-    for part in content:
+def content_parts(body, role, images):
+    """Normalize a list of content parts.
+
+    Text parts are flattened to the template's text part; user image_url
+    parts are collected in order when the caller can encode images. Other
+    media or malformed parts fail. Returns the parts for the template."""
+    parts = []
+    for part in body:
         if isinstance(part, str):
-            texts.append(part)
+            parts.append(dict(type="text", text=part))
             continue
         if not isinstance(part, dict):
-            fail("expected text messages")
+            fail("expected a content part")
         kind = part.get("type")
-        if kind in MEDIA_PARTS:
+        if kind in TEXT_PARTS and isinstance(part.get("text"), str):
+            parts.append(dict(type="text", text=part["text"]))
+        elif kind == "image_url" and role == "user" and images is not None:
+            source = part.get("image_url")
+            if not isinstance(source, dict) or not isinstance(source.get("url"), str):
+                fail("expected image_url.url")
+            if len(images) >= 8:
+                fail("expected at most eight images")
+            images.append(source["url"])
+            parts.append(dict(type="image_url"))
+        elif kind in MEDIA_PARTS:
             fail("media input is not supported; send text messages")
-        text = part.get("text")
-        if kind in ("text", "input_text", "output_text", None) and isinstance(text, str):
-            texts.append(text)
         else:
-            fail("unsupported message content part")
-    return "".join(texts)
+            fail("expected text or a user image_url")
+    return parts
 
 
-def history(messages):
+def history(messages, images=None):
     if not isinstance(messages, list) or not messages:
         fail("expected nonempty messages")
     result, pending = [], {}
@@ -56,8 +63,15 @@ def history(messages):
         if not isinstance(m, dict) or m.get("role") not in (
                 "system", "developer", "user", "assistant", "tool"):
             fail("invalid message role")
-        role, raw = m["role"], m.get("content")
-        body = None if raw is None else content_text(raw)
+        role, body = m["role"], m.get("content")
+        if isinstance(body, list) and body:
+            body = content_parts(body, role, images)
+        elif isinstance(body, str):
+            pass
+        elif body is None and role == "assistant" and (m.get("tool_calls") or m.get("reasoning_content") or m.get("reasoning")):
+            body = ""
+        else:
+            fail("expected text or a nonempty content array")
         out = dict(role=role, content=body)
         if role == "assistant":
             thought = m.get("reasoning_content") or m.get("reasoning")
@@ -79,6 +93,7 @@ def history(messages):
                         args = json.loads(args)
                     if not isinstance(args, dict):
                         fail("function arguments must be a JSON object")
+                    json.dumps(args, allow_nan=False)
                     pending[key] = name
                     out["tool_calls"].append(dict(id=key, type="function",
                                                   function=dict(name=name, arguments=args)))
@@ -95,13 +110,6 @@ def history(messages):
             if not isinstance(name, str) or not name:
                 fail("tool result needs a name or matching tool_call_id")
             out["name"] = name
-        if role == "assistant":
-            if body is None and not (out.get("tool_calls") or out.get("reasoning_content")):
-                fail("expected text messages")
-            if body is None:
-                out["content"] = ""
-        elif not isinstance(body, str):
-            fail("expected text messages")
         result.append(out)
     return result
 
@@ -210,7 +218,7 @@ class Channels:
         self.policy, self.emit = policy, emit
         self.buffer = policy.prefix
         self.recipient = None
-        self.inline_thought = False
+        self.inline_thought = 0
         self.calls = []
         self.message = dict(role="assistant", content="")
         self.stopped = False
@@ -282,7 +290,7 @@ class Channels:
                 self.buffer = before
                 self.body(True)
                 self.buffer = rest
-                self.inline_thought = tag == "<think>"
+                self.inline_thought = max(0, self.inline_thought + (1 if tag == "<think>" else -1))
                 self.recipient = "self" if self.inline_thought else "user"
                 continue
             marker, sep, rest = self.buffer[boundary.start():].partition("|>")
@@ -294,7 +302,7 @@ class Channels:
             self.buffer = self.buffer[:boundary.start()]
             self.body(True)
             self.buffer, self.recipient = rest, None
-            self.inline_thought = False
+            self.inline_thought = 0
             if marker in ("<|eot|>", "<|end_of_text|>"):
                 self.stopped = True
 

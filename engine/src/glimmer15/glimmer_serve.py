@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Text chat for the packed INT4 target and DFlash-2 assistant."""
+"""Chat with a packed INT4 or GGUF target, image encoder and DFlash-2 assistant."""
 import argparse
 import hmac
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
+import traceback
 import time
 import uuid
 from datetime import datetime, timezone
@@ -185,7 +187,7 @@ class ChatFormat:
         env.globals["raise_exception"] = fail
         self.template = env.from_string(source)
 
-    def encode(self, messages, effort, date=None, policy=None):
+    def encode(self, messages, effort, date=None, policy=None, images=None):
         effort = normalize_effort(effort)
         policy = policy or Policy({})
         template_effort = effort
@@ -195,7 +197,7 @@ class ChatFormat:
             # valid strength.
             policy.thinking = False
             template_effort = "low"
-        messages = history(messages)
+        messages = history(messages, images)
         # The native template has no tool_choice or thinking switch.
         # Restrict available schemas and prime the corresponding recipient.
         if policy.required:
@@ -221,20 +223,46 @@ class Runner:
         self.args = args
         self.telemetry = telemetry
         self.format = ChatFormat(args.model_dir)
+        self.vision = None
         cmd = [str(args.runner.resolve()), str(args.model_dir), "--serve-stdio",
                "--gpus", str(args.gpus), "--capacity", str(args.capacity)]
-        for flag in ("cvec", "cvec_scale", "cvec_layers"):
-            value = getattr(args, flag)
+        if getattr(args, "gpu_embed", False):
+            cmd.append("--gpu-embed")
+        if getattr(args, "no_draft", False):
+            cmd.append("--no-draft")
+        for flag in ("cvec", "cvec_scale", "cvec_layers", "gguf", "draft_gguf", "kv_type", "vram_budget"):
+            value = getattr(args, flag, None)
             if value is not None:
                 cmd.extend(["--" + flag.replace("_", "-"), str(value)])
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     text=True, bufsize=1)
+                                     stderr=subprocess.PIPE, text=True, bufsize=1)
         try:
-            if not self.read().get("ready"):
+            line = self.proc.stdout.readline()
+            if not line:
+                detail = ""
+                try:
+                    detail = (self.proc.stderr.read() or "").strip()
+                except Exception:
+                    pass
+                try:
+                    self.proc.wait(timeout=3)
+                except Exception:
+                    pass
+                code = self.proc.poll()
+                raise RuntimeError(f"runner exited (code {code})" + (": " + detail if detail else ""))
+            if not json.loads(line).get("ready"):
                 raise RuntimeError("runner failed to initialize")
         except BaseException:
             self.close()
             raise
+        def drain():
+            try:
+                for chunk in self.proc.stderr:
+                    sys.stderr.write(chunk)
+                    sys.stderr.flush()
+            except (OSError, ValueError):
+                pass
+        threading.Thread(target=drain, daemon=True).start()
 
     def read(self):
         line = self.proc.stdout.readline()
@@ -243,13 +271,24 @@ class Runner:
         return json.loads(line)
 
     def close(self):
-        self.proc.stdin.close()
+        try:
+            if self.proc.poll() is None:
+                self.proc.stdin.write("QUIT\n")
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        try:
+            self.proc.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
         try:
             self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
-        self.proc.stdout.close()
+        try:
+            self.proc.stdout.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
 
     def complete(self, request, send=None):
         if not isinstance(request, dict):
@@ -279,7 +318,13 @@ class Runner:
                 effort = kwargs.get("reasoning_effort")
         if effort is None:
             effort = self.args.reasoning_effort
-        ids = self.format.encode(request.get("messages"), effort, policy=policy)
+        urls = []
+        ids = self.format.encode(request.get("messages"), effort, policy=policy, images=urls)
+        if urls:
+            if self.vision is None:
+                from glimmer_vision import Vision
+                self.vision = Vision(self.args.model_dir, self.args.vision_device)
+            ids, images = self.vision.prepare(ids, urls, self.format.tok)
         room = self.args.capacity - 16 - len(ids)
         if room < 1:
             fail("prompt exceeds capacity minus 16 reserved tokens")
@@ -308,6 +353,11 @@ class Runner:
         telemetry = self.telemetry
         if telemetry:
             telemetry.begin(len(ids), limit)
+        if urls:
+            params["image_rows"] = sum(h * w for _, _, (h, w) in images)
+            payload, vision_stats = self.vision.features(images)
+            if len(payload) != params["image_rows"] * 6656 * 2:
+                raise RuntimeError("unexpected image embedding size")
         emitted = 0
 
         def read_row():
@@ -326,6 +376,12 @@ class Runner:
             row = read_row()
             if "error" in row:
                 fail(row["error"])
+            if urls:
+                if row.get("image_bytes") != len(payload):
+                    raise RuntimeError("incompatible image protocol")
+                self.proc.stdin.buffer.write(payload)
+                self.proc.stdin.buffer.flush()
+                row = read_row()
             # Always drain the current response on disconnect or malformed output.
             # A subsequent client must never consume the previous turn's IDs.
             try:
@@ -355,6 +411,8 @@ class Runner:
                          total_tokens=len(ids) + len(output),
                          prompt_tokens_details=dict(cached_tokens=row["cached_tokens"]))
             row["prefill_ms"] = row["pp_s"] * 1000
+            if urls:
+                row.update(vision_stats)
             if telemetry:
                 telemetry.finish(row, usage, finish)
             if stream:
@@ -422,6 +480,7 @@ class Engine:
                 self.runner = Runner(self.args, self.telemetry)
                 self.state = "running"
             except Exception:
+                traceback.print_exc()
                 self.runner = None
                 self.state = "unloaded"
                 raise
@@ -563,8 +622,8 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             size = int(self.headers.get("Content-Length", 0))
-            if not 0 < size <= 1048576:
-                fail("expected 1 to 1048576 bytes")
+            if not 0 < size <= 16 << 20:
+                fail("expected a nonempty request up to 16 MiB")
             result = engine.complete(json.loads(self.rfile.read(size)), event)
             if started:
                 return event(None)
@@ -611,9 +670,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("chat", "serve"))
     parser.add_argument("--model-dir", required=True, type=Path)
+    parser.add_argument("--gguf", type=Path, help="Target GGUF; the tokenizer still comes from --model-dir")
+    parser.add_argument("--draft-gguf", type=Path, help="DFlash-2 Q4_K instead of packed-int4-assistant")
+    parser.add_argument("--no-draft", action="store_true", help="GGUF target alone, saves about 2.2 GiB")
+    parser.add_argument("--kv-type", choices=("q4", "int8", "auto"), help="Global KV cache. int8 by default for GGUF, q4 for packed INT4")
+    parser.add_argument("--vram-budget", help="Fit the KV type and prefill width, for example 12G")
+    parser.add_argument("--gpu-embed", action="store_true", help="Keep GGUF token embeddings on each device")
     parser.add_argument("--runner", type=Path, default=Path("build/glimmer_runner"))
     parser.add_argument("--gpus", type=int, choices=(1, 2, 4), default=1)
-    parser.add_argument("--capacity", "--max-context", type=int, default=12288)
+    parser.add_argument("--vision-device", choices=("auto", "gpu", "cpu"), default="auto")
+    parser.add_argument("--capacity", "--max-context", "--max-ctx", type=int, default=12288)
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--reasoning-effort", choices=EFFORTS, default="low")
     parser.add_argument("--cvec", type=Path)
@@ -624,6 +690,7 @@ def main():
     parser.add_argument("--port", type=int, default=18000)
     parser.add_argument("--api-key", default=os.environ.get("GLIMMER_API_KEY") or None)
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     telemetry = Telemetry(args.capacity)
     engine = Engine(args, telemetry)
     try:
