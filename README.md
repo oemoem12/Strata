@@ -6,6 +6,10 @@
 
 Run Meta's packed INT4 model and DFlash-2 assistant on one 24 GB RTX 3090 or split text inference across two or four cards. The [standalone engine](engine/src/glimmer15) loads the original safetensors, verifies the file hashes and packs the matrices in memory. The HTTP endpoint also accepts still images. Image inference was tested on one RTX 3090. The desktop app and top-level launcher do not select this backend.
 
+## Windows portable package
+
+For Windows 10/11 with an RTX 3080 20GB, the fork keeps a portable package and a bilingual guide: **[docs/WINDOWS_GLIMMER15.md](docs/WINDOWS_GLIMMER15.md)**. It bundles `START-HERE.bat` (downloads Packed INT4 or GSQ-RCO GGUF models and updates `Start-Glimmer.bat` for the chosen model), `Start-Glimmer.bat`, the native Windows runner and the image encoder. Latest release: [v0.2.29-win-glimmer15](https://github.com/oemoem12/Strata/releases/tag/v0.2.29-win-glimmer15).
+
 ## Quick start
 
 Use Linux x86-64, a CUDA 13 driver and toolkit with `nvcc` on PATH, a C++20 compiler with OpenMP, CMake 3.20+, OpenSSL development headers and Python 3.10+. On Ubuntu, the host build packages are `build-essential cmake libssl-dev python3-venv`. Keep `tp_probe` next to the runner.
@@ -120,6 +124,7 @@ print(json.load(urllib.request.urlopen(req))["choices"][0]["message"])
 - `--vision-device auto` checks free memory on the first visible GPU after the text runner starts. It falls back to CPU for the encoder if memory is tight. Use `gpu` to require CUDA or `cpu` to keep the encoder off the GPU. The language model still needs CUDA. Both paths allow 4096 visual tokens per image. The whole prompt, including these tokens, must fit the context budget.
 - Each image is limited to 8 MiB decoded file size, 16 megapixels and 16384 pixels per side. Each request is limited to 16 MiB of JSON, eight images, 32 megapixels and 8192 visual tokens in total.
 - `timings.vision_device`, `vision_ms`, `image_tokens` and `cached_images` report placement, encoder time including lazy initialization, visual token count and reused encodings. Runner timings exclude image processing. A changed image invalidates KV reuse at the first different embedding, even if its patch count stays the same.
+- On the CPU path the float32 encoder weights take about 7.7 GB of RAM. `--vision-idle` (default 300 seconds) releases them after that long without an image request and returns the pages to the OS; the next image reloads them. Use `--vision-idle 0` to keep them resident for faster first images. Weight shards are file-mapped, and the runner releases the host mappings after uploading the model to the GPU.
 
 For raw token IDs, image framing and benchmark plans see the [native protocol](engine/src/glimmer15/runner/README.md).
 
