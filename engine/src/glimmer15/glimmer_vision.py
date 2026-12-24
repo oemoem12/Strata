@@ -193,17 +193,21 @@ class Vision:
         if ids.count(PATCH) != len(urls) or start is None or end is None:
             raise ValueError("image placeholders do not match the supplied content")
         images, expanded = [], []
-        total = pixels = 0
+        # A chat that replays earlier screenshots can ask for more than the
+        # runner's 8192-row image budget (three 4096-token screenshots are
+        # already over it). Share the budget between the pictures of this
+        # request and scale their grids down rather than rejecting the turn.
+        limit = min(self.limit, 8192 // len(urls))
+        total = 0
         for token in ids:
             if token != PATCH:
                 expanded.append(token)
                 continue
             key, image = open_image(urls[len(images)])
-            grid = grid_size(image.height, image.width, self.limit)
+            grid = grid_size(image.height, image.width, limit)
             count = grid[0] * grid[1]
             total += count
-            pixels += image.height * image.width
-            if total > 8192 or pixels > 32_000_000:
+            if total > 8192:
                 raise ValueError("images exceed 8192 tokens or 32 MP per request")
             images.append((key, image, grid))
             expanded.extend([start] + [PATCH] * count + [end])
@@ -218,13 +222,17 @@ class Vision:
         rows = []
         hits = 0
         for key, image, grid in images:
-            data = used.get(key) or self.cache.get(key)
+            # The same picture can be asked for at a different grid (the
+            # request budget depends on how many pictures it carries), and
+            # its rows have one embedding per grid cell. Key the cache by both.
+            cache_key = (key, grid)
+            data = used.get(cache_key) or self.cache.get(cache_key)
             if data is None:
                 x = encode(patchify(image, grid), grid, self.tensors, self.config)
                 data = x.bfloat16().cpu().contiguous().view(torch.uint8).numpy().tobytes()
             else:
                 hits += 1
-            used[key] = data
+            used[cache_key] = data
             rows.append(data)
         self.cache = used
         return b"".join(rows), hits

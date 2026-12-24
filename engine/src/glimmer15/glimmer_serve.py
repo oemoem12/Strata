@@ -636,6 +636,8 @@ class Handler(BaseHTTPRequestHandler):
             if started:
                 return event(None)
         except (ValueError, RecursionError) as exc:
+            sys.stderr.write(f"rejected request: {exc}\n")
+            sys.stderr.flush()
             if started:
                 event(dict(error=dict(message=str(exc), code=400)))
                 return event(None)
