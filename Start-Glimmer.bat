@@ -73,7 +73,7 @@ rem keeps only the newest 4 host pages (8192 tokens, ~0.5 GB RAM) so a long
 rem prompt no longer pins 59 KiB per token in RAM. At 163840 the CUDA split
 rem workspace is about 1.4 GB (startup needs about 1.6 GB free VRAM before
 rem allocating it on the 20 GB card); a request needs input + MAX_TOKENS +
-rem 16 draft slots inside CAPACITY (about 128K prompt with MAX_TOKENS=32768;
+rem 16 draft slots inside CAPACITY (about 96K prompt with MAX_TOKENS=65536;
 rem the engine shortens the output budget for longer prompts).
 rem If the engine reports "insufficient free VRAM", step down to 131072,
 rem or set GLIMMER_CHUNK=512 before starting this script (halves the split
@@ -81,10 +81,10 @@ rem workspace; 512 is a supported chunk size).
 set "CAPACITY=163840"
 rem Output budget for one reply, INCLUDING hidden thinking. The engine stops
 rem at this token count even if the model is still thinking, which leaves no
-rem visible answer. 32768 gives long answers room; a prompt leaves
+rem visible answer. 65536 gives long answers room; a prompt leaves
 rem CAPACITY - prompt - 16 tokens for output, and the engine shortens the
 rem budget automatically when a long prompt leaves less room than this.
-set "MAX_TOKENS=32768"
+set "MAX_TOKENS=65536"
 rem Default reasoning effort: off | low | medium | high | xhigh.
 rem The chat's Reasoning menu can pick Off/Low/Medium/High/Max per conversation
 rem (sent as none/low/medium/high/xhigh for Muse Glimmer). This value is the

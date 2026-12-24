@@ -169,7 +169,7 @@ curl -X POST http://127.0.0.1:18000/v1/chat/completions ^
 | `MODEL_DIR` | `models\glimmer` | 模型目录，由 `START-HERE.bat` 自动更新 |
 | `GGUF` / `DRAFT_GGUF` | 空 | GGUF 量化模型与 DFlash-2 draft 路径，由 `START-HERE.bat` 写入；Packed INT4 时为空 |
 | `CAPACITY` | `163840` | 上下文长度（最高 262144）。显存不足时按 `131072` → `114688` → `98304` → `65536` 递减 |
-| `MAX_TOKENS` | `32768` | 单次输出上限（**包含隐藏思考**）；提示词较长时引擎会自动下调 |
+| `MAX_TOKENS` | `65536` | 单次输出上限（**包含隐藏思考**）；提示词较长时引擎会自动下调 |
 | `REASONING_EFFORT` | `medium` | 默认思考强度：`off` / `low` / `medium` / `high` / `xhigh` |
 | `VISION_IDLE` | `300` | 识图空闲多少秒后释放视觉权重并归还内存；`0` = 常驻不释放 |
 | `CVEC` | 拒绝向量路径 | 留空则跳过拒绝方向向量 |
@@ -183,7 +183,7 @@ KV 缓存：Glimmer 全局 KV 缓存固定为 4-bit（KV32），解码局部缓�
 - **内存占用大幅下降**：权重 shard 改为 Win32 文件映射（只读文件后备页），runner 上传显卡后立即释放主机映射；引擎从旧版可用内存约 1.9GB 提升到空闲约 22GB（32GB 内存机器实测），runner 工作集约 165MB。
 - **START-HERE.bat 模型向导**：只保留 Glimmer 引擎，提供 4 个模型下载选项（Packed INT4 / GGUF IQ3_XXS / IQ2_XS / IQ3_S），下载后自动更新 `Start-Glimmer.bat` 并可直接启动。
 - **GGUF + DFlash-2 支持**（`--gguf` / `--draft-gguf`，由向导自动配置）。
-- **160K 上下文 / 32K 输出 / 五档思考强度**（`off` / `low` / `medium` / `high` / `xhigh`）。
+- **160K 上下文 / 64K 输出 / 五档思考强度**（`off` / `low` / `medium` / `high` / `xhigh`）。
 - 发布版 `Start-Glimmer.bat` 默认不包含 API Key（`API_KEY=` 留空）。
 
 ### 常见问题
@@ -362,7 +362,7 @@ Edit the BAT file and save it to change these values:
 | `MODEL_DIR` | `models\glimmer` | Model directory; updated by `START-HERE.bat` |
 | `GGUF` / `DRAFT_GGUF` | empty | GGUF target and DFlash-2 draft paths, written by `START-HERE.bat`; empty for Packed INT4 |
 | `CAPACITY` | `163840` | Context length (up to 262144). On insufficient VRAM step down: `131072` → `114688` → `98304` → `65536` |
-| `MAX_TOKENS` | `32768` | Per-reply output budget (**includes hidden thinking**); shortened automatically for long prompts |
+| `MAX_TOKENS` | `65536` | Per-reply output budget (**includes hidden thinking**); shortened automatically for long prompts |
 | `REASONING_EFFORT` | `medium` | Default thinking effort: `off` / `low` / `medium` / `high` / `xhigh` |
 | `VISION_IDLE` | `300` | Seconds without image requests before vision weights are released; `0` keeps them resident |
 | `CVEC` | refusal vector path | Empty = skip the refusal-direction vector |
@@ -376,7 +376,7 @@ KV cache: Glimmer keeps the global KV cache at 4 bits (KV32) and the local decod
 - **Much lower memory use**: weight shards use Win32 file mappings (read-only file-backed pages), and the runner releases host mappings after uploading to the GPU. On a 32GB machine free RAM went from about 1.9GB to about 22GB when idle; the runner working set is about 165MB.
 - **Model wizard in START-HERE.bat**: Glimmer only, four download choices (Packed INT4 / GGUF IQ3_XXS / IQ2_XS / IQ3_S), then updates `Start-Glimmer.bat` automatically and offers to start it.
 - **GGUF + DFlash-2 support** (`--gguf` / `--draft-gguf`, configured by the wizard).
-- **160K context / 32K output / five reasoning levels** (`off` / `low` / `medium` / `high` / `xhigh`).
+- **160K context / 64K output / five reasoning levels** (`off` / `low` / `medium` / `high` / `xhigh`).
 - The release `Start-Glimmer.bat` ships without an API key (`API_KEY=` empty).
 
 ### Troubleshooting
