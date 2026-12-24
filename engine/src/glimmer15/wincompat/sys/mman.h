@@ -1,10 +1,18 @@
 #pragma once
-// Windows compatibility sys/mman.h: emulate mmap/munmap by reading the whole
-// file through the descriptor. Read-only maps only, which is all the weight
-// loader needs.
-#include <stdio.h>
-#include <stdlib.h>
+// Windows compatibility sys/mman.h: read-only mappings through the Win32
+// file mapping API. The pages stay file-backed (the OS can trim them under
+// memory pressure) instead of being copied into the process heap, and
+// UnmapViewOfFile releases the view when the weight loader drops it.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <io.h>
+#include <stdint.h>
+#include <stdlib.h>
 
 #define PROT_READ  1
 #define PROT_WRITE 2
@@ -14,14 +22,19 @@
 #define MAP_FAILED  ((void*)-1)
 
 inline void* mmap(void* /*addr*/, size_t len, int /*prot*/, int /*flags*/, int fd, size_t off) {
-    FILE* f = fdopen(_dup(fd), "rb");
-    if (!f) return MAP_FAILED;
-    if (off && _fseeki64(f, (long long)off, SEEK_SET) != 0) { fclose(f); return MAP_FAILED; }
-    void* p = malloc(len);
-    if (!p) { fclose(f); return MAP_FAILED; }
-    if (fread(p, 1, len, f) != len) { free(p); fclose(f); return MAP_FAILED; }
-    fclose(f);
-    return p;
+    if (!len) return MAP_FAILED;
+    intptr_t os = _get_osfhandle(fd);
+    if (os == -1) return MAP_FAILED;
+    HANDLE section = CreateFileMappingW(reinterpret_cast<HANDLE>(os), nullptr,
+                                        PAGE_READONLY, 0, 0, nullptr);
+    if (!section) return MAP_FAILED;
+    const DWORD high = static_cast<DWORD>(static_cast<uint64_t>(off) >> 32);
+    const DWORD low = static_cast<DWORD>(static_cast<uint64_t>(off) & 0xffffffffu);
+    void* p = MapViewOfFile(section, FILE_MAP_READ, high, low, len);
+    CloseHandle(section);
+    return p ? p : MAP_FAILED;
 }
 
-inline int munmap(void* p, size_t /*len*/) { free(p); return 0; }
+inline int munmap(void* p, size_t /*len*/) {
+    return p && p != MAP_FAILED ? (UnmapViewOfFile(p) ? 0 : -1) : 0;
+}

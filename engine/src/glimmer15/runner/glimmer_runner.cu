@@ -1401,6 +1401,10 @@ int main(int argc,char** argv){
 #endif
         if(serve){
             Session session(devices,false,wt,dr,capacity);
+            // Every weight now lives on the devices. Drop the host mappings so
+            // the shard pages do not stay pinned in RAM for the whole session.
+            wt.release();
+            dr.release();
             cout<<"{\"ready\":true,\"capacity\":"<<capacity<<"}"<<std::endl;
             string line;
             while(std::getline(std::cin,line)){

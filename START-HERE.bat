@@ -1,76 +1,205 @@
 @echo off
-rem Strata for Windows: the first run installs everything and starts the model; later runs just start it.
-rem Needs only an NVIDIA or AMD graphics driver. Python is installed for your user account if it is missing (no admin needed).
-setlocal
-rem Python reads and writes text as UTF-8, not in the Windows code page (cp1251, cp866, ...): a folder or user name with Cyrillic or other letters stays intact (#3202).
-set "PYTHONUTF8=1"
-title Strata
+chcp 65001 >nul
+setlocal EnableDelayedExpansion
+rem =====================================================================
+rem  Muse Glimmer 1.5 30B (Strata, Windows) - model setup
+rem
+rem  Pick a model below. The script downloads it from Hugging Face
+rem  (hf-mirror.com mirror), then updates MODEL_DIR / CVEC / GGUF /
+rem  DRAFT_GGUF in Start-Glimmer.bat so that launcher starts this model.
+rem  Run this script again at any time to switch models.
+rem =====================================================================
+title Muse Glimmer 1.5 30B - Model Setup
 cd /d "%~dp0"
-rem the Terminal's sources and everything setup writes live in terminal\ (0.2.16 layout); an older clone's .venv moves there once
-if exist "terminal\setup.py" (
-  if not exist "terminal\.venv" if exist ".venv\Scripts\python.exe" move ".venv" "terminal\.venv" >nul
-  cd /d "%~dp0terminal"
-)
-rem A bundled Python runtime (the python\ folder of the terminal archive) is used when it is there: nothing to find,
-rem install or download. (START-HERE.bat --setup, --update)
-if exist "python\python.exe" goto bundled
-if exist ".venv\Scripts\python.exe" goto run
 
-call :findpy
-if defined PY goto venv
+set "ROOT=%~dp0"
+if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
+
+rem ---------------- Network and Python ----------------
+set "HTTP_PROXY="
+set "HTTPS_PROXY="
+set "ALL_PROXY="
+set "http_proxy="
+set "https_proxy="
+set "all_proxy="
+set "HF_ENDPOINT=https://hf-mirror.com"
+set "HF_HUB_DISABLE_TELEMETRY=1"
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+
+set "PYTHON=python"
+if exist "D:\Program Files\Python313\python.exe" set "PYTHON=D:\Program Files\Python313\python.exe"
+
+set "REPO=alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata"
+set "VECTOR_NAME=Muse-Glimmer-1.5-30B-refusal-direction.gguf"
+set "DRAFT_NAME=dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
+
+:menu
+cls
 echo.
-echo  Python 3.10 or newer is not installed. Installing Python 3.12 for your user account ...
-where winget >nul 2>nul
-if errorlevel 1 goto pyorg
-winget install -e --id Python.Python.3.12 --scope user --silent --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity
-call :findpy
-if defined PY goto venv
-:pyorg
-echo  Downloading the Python installer from python.org ...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; Invoke-WebRequest -UseBasicParsing https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe -OutFile \"$env:TEMP\strata-python-setup.exe\""
-if exist "%TEMP%\strata-python-setup.exe" "%TEMP%\strata-python-setup.exe" /quiet InstallAllUsers=0 PrependPath=1 Include_launcher=1 Include_test=0
-call :findpy
-if defined PY goto venv
+echo  ================================================================
+echo    Muse Glimmer 1.5 30B  -  choose a model to download / use
+echo  ================================================================
 echo.
-echo  Python could not be installed automatically.
-echo  Install 64-bit Python 3.12 from https://www.python.org/downloads/ ("Add python.exe to PATH"),
-echo  then double-click START-HERE.bat again.
-pause
-exit /b 1
+echo    [1] Packed INT4        best quality       about 19 GB
+echo        -^> models\glimmer
+echo    [2] GSQ-RCO GGUF IQ3_XXS  balanced       about 16 GB
+echo        -^> models\glimmer-gguf-iq3xxs
+echo    [3] GSQ-RCO GGUF IQ2_XS   smallest       about 14 GB
+echo        -^> models\glimmer-gguf-iq2xs
+echo    [4] GSQ-RCO GGUF IQ3_S    higher quality about 17 GB
+echo        -^> models\glimmer-gguf-iq3s
+echo.
+echo    [0] Exit
+echo.
+echo  All options include the refusal-direction vector and the DFlash-2
+echo  draft (GGUF options) needed by Start-Glimmer.bat.
+echo.
+set "CHOICE="
+set /p "CHOICE=Select [1-4, 0=exit]: "
+if "!CHOICE!"=="0" goto :end
+if "!CHOICE!"=="1" goto :pick_packed
+if "!CHOICE!"=="2" goto :pick_iq3xxs
+if "!CHOICE!"=="3" goto :pick_iq2xs
+if "!CHOICE!"=="4" goto :pick_iq3s
+echo.
+echo  Invalid choice. Enter 1, 2, 3, 4 or 0.
+ping -n 3 127.0.0.1 >nul
+goto :menu
 
-:venv
-rem a private environment inside this folder, so nothing is installed into the system Python
-%PY% -m venv .venv
-if exist ".venv\Scripts\python.exe" goto run
-echo  Could not create the Python environment in .venv
-pause
-exit /b 1
+:pick_packed
+set "LABEL=Packed INT4"
+set "MODEL_DIR=!ROOT!\models\glimmer"
+set "GGUF="
+set "DRAFT_GGUF="
+set "CVEC=!MODEL_DIR!\%VECTOR_NAME%"
+set "NEED=!MODEL_DIR!\packed-int4\tokenizer.json"
+set "INCLUDES=--include packed-int4/* --include packed-int4-assistant/* --include %VECTOR_NAME% --include SHA256SUMS --include LICENSE --include USAGE_POLICY.md"
+goto :check_existing
 
-:bundled
-set "PYTHONNOUSERSITE=1"
-set "PYTHONHOME="
-set "PYTHONPATH="
-rem one block, read before it runs: setup.py --update pulls the newest code, which can change this very file
-(
-  "python\python.exe" setup.py %*
-  if errorlevel 1 pause
-  exit /b
+:pick_iq3xxs
+set "LABEL=GSQ-RCO GGUF IQ3_XXS"
+set "MODEL_DIR=!ROOT!\models\glimmer-gguf-iq3xxs"
+set "QUANT=Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf"
+goto :pick_gguf
+
+:pick_iq2xs
+set "LABEL=GSQ-RCO GGUF IQ2_XS"
+set "MODEL_DIR=!ROOT!\models\glimmer-gguf-iq2xs"
+set "QUANT=Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf"
+goto :pick_gguf
+
+:pick_iq3s
+set "LABEL=GSQ-RCO GGUF IQ3_S"
+set "MODEL_DIR=!ROOT!\models\glimmer-gguf-iq3s"
+set "QUANT=Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf"
+goto :pick_gguf
+
+:pick_gguf
+set "GGUF=!MODEL_DIR!\gsq-rco-gguf\!QUANT!"
+set "DRAFT_GGUF=!MODEL_DIR!\gsq-rco-gguf\%DRAFT_NAME%"
+set "CVEC=!MODEL_DIR!\%VECTOR_NAME%"
+set "NEED=!MODEL_DIR!\gsq-rco-gguf\!QUANT!"
+set "INCLUDES=--include gsq-rco-gguf/!QUANT! --include gsq-rco-gguf/%DRAFT_NAME% --include gsq-rco-gguf/SHA256SUMS --include packed-int4/model-00004-of-00004.safetensors --include packed-int4/*.json --include packed-int4/chat_template.jinja --include %VECTOR_NAME% --include SHA256SUMS --include LICENSE --include USAGE_POLICY.md"
+goto :check_existing
+
+:check_existing
+if not exist "!NEED!" goto :do_download
+echo.
+echo  Existing files found in:
+echo    !MODEL_DIR!
+echo.
+set "ANS="
+set /p "ANS=Reuse them without downloading? [Y/N]: "
+if /i "!ANS!"=="Y" goto :apply
+if /i "!ANS!"=="N" goto :do_download
+goto :check_existing
+
+:do_download
+call :check_python
+if errorlevel 1 goto :pause_menu
+echo.
+echo  Downloading !LABEL! with hf-mirror.com ...
+echo    target: !MODEL_DIR!
+echo  Large files: an interrupted download resumes when you run this
+echo  script again and pick the same option.
+echo.
+"!PYTHON!" -m huggingface_hub.cli.hf download %REPO% --local-dir "!MODEL_DIR!" --max-workers 2 !INCLUDES!
+if errorlevel 1 goto :download_failed
+echo.
+echo  Download complete.
+goto :apply
+
+:download_failed
+echo.
+echo  [X] Download failed or was interrupted.
+echo      Check the network and run START-HERE.bat again; files that
+echo      already finished are kept and will not be downloaded twice.
+goto :pause_menu
+
+:apply
+echo.
+echo  Updating Start-Glimmer.bat ...
+set "GL_MODEL_DIR=!MODEL_DIR!"
+set "GL_CVEC=!CVEC!"
+set "GL_GGUF=!GGUF!"
+set "GL_DRAFT=!DRAFT_GGUF!"
+powershell -NoProfile -ExecutionPolicy Bypass -File "!ROOT!\tools\set-glimmer-model.ps1"
+if errorlevel 1 (
+    echo.
+    echo  [X] Could not update Start-Glimmer.bat.
+    goto :pause_menu
 )
-
-:run
-rem one block, read before it runs: setup.py --update pulls the newest code, which can change this very file
-(
-  ".venv\Scripts\python.exe" setup.py %*
-  if errorlevel 1 pause
-  exit /b
+echo.
+echo  Selected model: !LABEL!
+echo    MODEL_DIR = !MODEL_DIR!
+if defined GGUF echo    GGUF      = !GGUF!
+if defined DRAFT_GGUF echo    DRAFT     = !DRAFT_GGUF!
+echo    CVEC      = !CVEC!
+echo.
+set "ANS="
+set /p "ANS=Start Start-Glimmer.bat now? [Y/N]: "
+if /i "!ANS!"=="Y" (
+    call "!ROOT!\Start-Glimmer.bat"
+    goto :end
 )
+if /i "!ANS!"=="N" goto :end
+goto :apply_ask
 
-:findpy
-rem the py launcher first, then python on PATH (not the Microsoft Store stub), then the usual per-user folders
-set "PY="
-py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) and sys.maxsize > 2**32 else 1)" >nul 2>nul
-if not errorlevel 1 set "PY=py -3" & goto :eof
-python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) and sys.maxsize > 2**32 else 1)" >nul 2>nul
-if not errorlevel 1 set "PY=python" & goto :eof
-for %%V in (313 312 311 310) do if exist "%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe" set "PY="%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe"" & goto :eof
-goto :eof
+:apply_ask
+echo.
+set "ANS="
+set /p "ANS=Start Start-Glimmer.bat now? [Y/N]: "
+if /i "!ANS!"=="Y" (
+    call "!ROOT!\Start-Glimmer.bat"
+    goto :end
+)
+if /i "!ANS!"=="N" goto :end
+goto :apply_ask
+
+:pause_menu
+echo.
+pause
+goto :menu
+
+:check_python
+"!PYTHON!" --version >nul 2>nul
+if errorlevel 1 (
+    echo.
+    echo  [X] Python 3.10 or newer was not found.
+    echo      Install it from https://www.python.org/downloads/ ^(check
+    echo      "Add python.exe to PATH"^) and run this script again.
+    exit /b 1
+)
+"!PYTHON!" -c "import huggingface_hub" >nul 2>nul
+if not errorlevel 1 exit /b 0
+echo  Installing huggingface_hub ...
+"!PYTHON!" -m pip install --disable-pip-version-check "huggingface_hub>=1,<2"
+if errorlevel 1 (
+    echo  [X] Could not install huggingface_hub.
+    exit /b 1
+)
+exit /b 0
+
+:end
+endlocal

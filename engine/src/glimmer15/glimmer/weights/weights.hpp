@@ -30,6 +30,8 @@ public:
     Weights()=default; // target-only plans have no assistant
     // All returned views borrow this mapping. Vision is checked but not exposed.
     explicit Weights(const std::filesystem::path& root,bool assistant);
+    // Drop the host mappings once every tensor has been copied to the devices.
+    void release(){linear.clear();tensors.clear();maps.clear();}
     const auto& matrices()const{return linear;}
     const auto& views()const{return tensors;}
     const Tensor& at(const std::string& name)const{return tensors.at(name);}

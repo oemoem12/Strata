@@ -297,6 +297,12 @@ class Runner:
             self.proc.stdout.close()
         except (BrokenPipeError, OSError, ValueError):
             pass
+        if self.vision is not None:
+            try:
+                self.vision.close()
+            except Exception:
+                pass
+            self.vision = None
 
     def complete(self, request, send=None):
         if not isinstance(request, dict):
@@ -331,7 +337,8 @@ class Runner:
         if urls:
             if self.vision is None:
                 from glimmer_vision import Vision
-                self.vision = Vision(self.args.model_dir, self.args.vision_device)
+                self.vision = Vision(self.args.model_dir, self.args.vision_device,
+                                     getattr(self.args, "vision_idle", 300))
             ids, images = self.vision.prepare(ids, urls, self.format.tok)
         room = self.args.capacity - 16 - len(ids)
         if room < 1:
@@ -691,6 +698,8 @@ def main():
     parser.add_argument("--runner", type=Path, default=Path("build/glimmer_runner"))
     parser.add_argument("--gpus", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--vision-device", choices=("auto", "gpu", "cpu"), default="auto")
+    parser.add_argument("--vision-idle", type=int, default=300,
+                        help="Seconds without image requests before the CPU encoder weights are released (0 keeps them loaded)")
     parser.add_argument("--capacity", "--max-context", "--max-ctx", type=int, default=12288)
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--reasoning-effort", choices=EFFORTS, default="low")

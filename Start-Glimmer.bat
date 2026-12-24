@@ -25,8 +25,13 @@ set "PYTHON=python"
 if exist "D:\Program Files\Python313\python.exe" set "PYTHON=D:\Program Files\Python313\python.exe"
 
 rem ---------------- Model and engine paths ----------------
-rem Model directory: must contain packed-int4\ and packed-int4-assistant\
+rem Model directory: packed INT4 needs packed-int4\ and packed-int4-assistant\.
+rem GSQ-RCO GGUF needs packed-int4\ (tokenizer, template, vision shard) and the
+rem files set in GGUF / DRAFT_GGUF below. START-HERE.bat updates these paths.
 set "MODEL_DIR=D:\Strata-glimmer\models\glimmer"
+rem Optional GGUF target and DFlash-2 draft: leave empty for the packed INT4 model.
+set "GGUF="
+set "DRAFT_GGUF="
 rem Inference engine executable (compiled build output)
 set "RUNNER=D:\Strata-glimmer\engine\src\glimmer15\build\glimmer_runner.exe"
 
@@ -95,6 +100,12 @@ set "CVEC=D:\Strata-glimmer\models\glimmer\Muse-Glimmer-1.5-30B-refusal-directio
 rem Vector scale factor; empty = engine default.
 set "CVEC_SCALE="
 
+rem ---------------- Image encoder memory ----------------
+rem The vision tower is about 7.7 GB in CPU float32 when the GPU is full.
+rem Release those tensors after this many seconds without an image request
+rem (the next image reloads them); 0 keeps them resident for fastest first image.
+set "VISION_IDLE=300"
+
 rem ---------------- Dependency checks ----------------
 "%PYTHON%" -c "import tokenizers, jinja2" >nul 2>nul
 if errorlevel 1 (
@@ -121,7 +132,9 @@ if not exist "D:\Strata-glimmer\app\host\dist\index.html" (
 )
 
 rem ---------------- Shared engine arguments ----------------
-set "ENGINE_ARGS=--model-dir %MODEL_DIR% --runner %RUNNER% --gpus %GPUS% --capacity %CAPACITY% --max-tokens %MAX_TOKENS% --reasoning-effort %REASONING_EFFORT%"
+set "ENGINE_ARGS=--model-dir %MODEL_DIR% --runner %RUNNER% --gpus %GPUS% --capacity %CAPACITY% --max-tokens %MAX_TOKENS% --reasoning-effort %REASONING_EFFORT% --vision-idle %VISION_IDLE%"
+if defined GGUF set "ENGINE_ARGS=!ENGINE_ARGS! --gguf %GGUF%"
+if defined DRAFT_GGUF set "ENGINE_ARGS=!ENGINE_ARGS! --draft-gguf %DRAFT_GGUF%"
 if defined CVEC (
     if defined CVEC_SCALE (
         set "ENGINE_ARGS=!ENGINE_ARGS! --cvec !CVEC! --cvec-scale !CVEC_SCALE!"

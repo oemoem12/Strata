@@ -1,10 +1,12 @@
 """Muse Glimmer 1.5 still images. Text requests never import the tensor stack."""
 import base64
+import gc
 import hashlib
 import io
 import json
 import math
 import sys
+import threading
 import time
 
 PATCH = 200092
@@ -65,6 +67,27 @@ def patchify(image, grid):
     # Two identical temporal slices, then channels, then spatial patch pixels.
     patches = x.view(3, h, 14, w, 14).permute(1, 3, 0, 2, 4)
     return patches.reshape(h * w, -1).repeat(1, 2)
+
+
+def _trim_process():
+    """Return freed tensor pages to the OS.
+
+    Python frees the tensors, but Windows keeps the freed blocks committed in
+    the C heap and resident until memory pressure arrives. Trimming the working
+    set makes the ~7 GB available to other programs right away."""
+    try:
+        import ctypes
+        if sys.platform == "win32":
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            k32.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+            k32.SetProcessWorkingSetSize.restype = ctypes.c_int
+            k32.SetProcessWorkingSetSize(k32.GetCurrentProcess(),
+                                         ctypes.c_size_t(-1).value, ctypes.c_size_t(-1).value)
+        else:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 
 def weights(root, device):
@@ -176,17 +199,57 @@ def encode(patches, grid, tensors, config):
 
 
 class Vision:
-    def __init__(self, root, placement):
+    def __init__(self, root, placement, idle=300):
         self.root = root / "packed-int4"
         self.placement = placement
         self.device = None
         self.tensors = None
         self.cache = {}
+        self.lock = threading.Lock()
+        self.last_used = time.monotonic()
+        self.idle = max(0, int(idle or 0))
+        self._stop = threading.Event()
         self.config = json.loads((self.root / "config.json").read_text())
         proc = json.loads((self.root / "processor_config.json").read_text())["image_processor"]
         self.limit = proc["max_image_tokens"]
         if (proc["patch_size"], proc["merge_size"], proc["temporal_patch_size"], self.limit) != (14, 2, 2, 4096):
             raise ValueError("unsupported Muse image processor")
+        if self.idle:
+            threading.Thread(target=self._idle_loop, daemon=True).start()
+
+    def _idle_loop(self):
+        interval = max(1.0, min(30.0, self.idle / 2))
+        while not self._stop.wait(interval):
+            if self.tensors is None:
+                continue
+            with self.lock:
+                if self.tensors is not None and time.monotonic() - self.last_used >= self.idle:
+                    self._release_locked("idle")
+
+    def _release_locked(self, why):
+        if self.tensors is None:
+            return
+        was_cuda = self.device == "cuda"
+        self.tensors = None
+        self.device = None
+        self.cache.clear()
+        gc.collect()
+        if was_cuda:
+            try:
+                import torch
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        _trim_process()
+        print(f"Vision: released encoder weights ({why})", file=sys.stderr, flush=True)
+
+    def release(self):
+        with self.lock:
+            self._release_locked("unloaded")
+
+    def close(self):
+        self._stop.set()
+        self.release()
 
     def prepare(self, ids, urls, tokenizer):
         start, end = (tokenizer.token_to_id(f"<|image_{name}|>") for name in ("start", "end"))
@@ -245,35 +308,39 @@ class Vision:
             import safetensors
         except (ImportError, OSError) as exc:
             raise RuntimeError("image inputs need matching torch, torchvision >= 0.27 and safetensors") from exc
-        with torch.inference_mode():
-            device = self.device
-            if device is None:
-                device = "cpu"
-                if self.placement != "cpu" and torch.cuda.is_available():
-                    # Check *after* target, draft, KV and the CUDA context are live.
-                    # BF16 weights plus room for the largest image, graphs and transfer.
-                    try:
-                        free = torch.cuda.mem_get_info()[0]
-                    except torch.cuda.OutOfMemoryError:
-                        free = 0
-                    if self.placement == "gpu" or free >= 3840000000 + (2304 << 20):
-                        device = "cuda"
-                if device == "cpu" and self.placement == "gpu":
-                    raise RuntimeError("GPU vision requested but CUDA is unavailable")
-            try:
-                data, hits = self._run(images, device)
-            except torch.cuda.OutOfMemoryError:
-                if device != "cuda" or self.placement != "auto":
-                    raise RuntimeError("insufficient GPU memory for vision; try --vision-device cpu") from None
-                self.tensors = self.device = None
-                self.cache.clear()
-            if self.device is None:
-                # Outside the except block: release the traceback's live CUDA tensors.
-                torch.cuda.empty_cache()
-                print("Vision: retrying on CPU with the same patch budget", file=sys.stderr)
-                data, hits = self._run(images, "cpu")
-            if self.device == "cuda":
-                torch.cuda.empty_cache()
+        with self.lock:
+            self.last_used = time.monotonic()
+            with torch.inference_mode():
+                device = self.device
+                if device is None:
+                    device = "cpu"
+                    if self.placement != "cpu" and torch.cuda.is_available():
+                        # Check *after* target, draft, KV and the CUDA context are live.
+                        # BF16 weights plus room for the largest image, graphs and transfer.
+                        try:
+                            free = torch.cuda.mem_get_info()[0]
+                        except torch.cuda.OutOfMemoryError:
+                            free = 0
+                        if self.placement == "gpu" or free >= 3840000000 + (2304 << 20):
+                            device = "cuda"
+                    if device == "cpu" and self.placement == "gpu":
+                        raise RuntimeError("GPU vision requested but CUDA is unavailable")
+                try:
+                    data, hits = self._run(images, device)
+                except torch.cuda.OutOfMemoryError:
+                    if device != "cuda" or self.placement != "auto":
+                        raise RuntimeError("insufficient GPU memory for vision; try --vision-device cpu") from None
+                    self.tensors = self.device = None
+                    self.cache.clear()
+                if self.device is None:
+                    # Outside the except block: release the traceback's live CUDA tensors.
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    print("Vision: retrying on CPU with the same patch budget", file=sys.stderr)
+                    data, hits = self._run(images, "cpu")
+                if self.device == "cuda":
+                    torch.cuda.empty_cache()
+            self.last_used = time.monotonic()
         return data, dict(vision_device="gpu" if self.device == "cuda" else "cpu",
                           vision_ms=(time.perf_counter() - started) * 1000,
                           image_tokens=len(data) // (6656 * 2), cached_images=hits)
